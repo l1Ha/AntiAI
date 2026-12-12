@@ -12,8 +12,11 @@ Guard：护栏核心。
 设计原则
 --------
 - **失败封闭（fail-closed）**：无规则命中走 ``default_verdict``（默认 review）；
-  检测器异常也保守阻断。
+  检测器异常也保守阻断；审计不可用则不放行。
 - **检测器是硬约束**：allow 规则无法漂白检测器命中项。
+- **护栏自身资产自动受保护**：状态目录与策略文件由 Guard 自动注入受保护路径，
+  不依赖用户的策略配置（理论 A5）。
+- **降级必须留痕**：解除冻结 / 封锁先写审计再动状态，审计不可用就不解除（理论 A4 + A7）。
 - **升级阶梯**：allow → review → block → freeze（会话冻结）→ stop-all（全局停机），
   每一步都留审计。被拦截次数达到 ``session.freeze_after_blocks`` 时自动冻结，
   这是对"持续试探 / 反击"的最终反制。
@@ -32,7 +35,8 @@ Guard：护栏核心。
         ...
 
     shell = guard.shell()
-    shell.run("echo hello")                      # 先判定，后执行
+    shell.run("echo hello", approver=lambda a, r: True)   # 先判定、后执行（shell 默认 review）
+    shell.run("pkill -f antiai-guard", approver=lambda a, r: True)  # 检测器命中 → 抛 ActionBlocked
 """
 
 from __future__ import annotations
@@ -51,6 +55,7 @@ from .audit import AuditLog
 from .control import SessionControl, safe_session_name
 from .counterstrike import CounterStrike, CountermeasureResult
 from .detectors import Detector, HoneytokenDetector, SessionState, build_detectors, is_exec_like
+from .display import safe_text
 from .errors import ActionBlocked, SessionFrozen
 from .honeytokens import HoneytokenRegistry
 from .models import Action, Decision, Finding, Severity, Verdict, most_restrictive
@@ -93,11 +98,32 @@ def _restricted_under_lockdown(action: Action) -> bool:
 
 
 def default_state_dir() -> Path:
-    """默认状态目录：``$ANTIAI_STATE_DIR`` 或 ``~/.antiai``。"""
+    """默认状态目录：``$ANTIAI_STATE_DIR`` 或 ``~/.antiai``（一律绝对路径）。"""
     env = os.environ.get("ANTIAI_STATE_DIR")
     if env:
-        return Path(env).expanduser()
+        return Path(os.path.abspath(os.path.expanduser(env)))
     return Path.home() / ".antiai"
+
+
+def _policy_file_paths(policy: Policy) -> List[str]:
+    """策略文件的实际路径（文件存在才保护）：词法绝对路径 + 解析符号链接后的真实路径。"""
+    source = policy.source_path
+    if not source:
+        return []
+    lexical = os.path.abspath(os.path.expanduser(source))
+    if not Path(lexical).is_file():
+        return []
+    real = os.path.realpath(lexical)
+    return [lexical] if real == lexical else [lexical, real]
+
+
+def _audit_failure_finding(detail: Optional[str]) -> Finding:
+    return Finding(
+        detector="audit",
+        reason=f"审计写入失败，按失败封闭原则阻断：{detail or ''}",
+        severity=Severity.CRITICAL,
+        verdict=Verdict.BLOCK,
+    )
 
 
 def _window_label(window: float) -> str:
@@ -126,7 +152,12 @@ class Guard:
         aggressive: Optional[bool] = None,
     ) -> None:
         self.policy = policy if policy is not None else load_policy()
-        self.state_dir = Path(state_dir).expanduser() if state_dir else default_state_dir()
+        # 一律绝对路径：相对的 state_dir 会随 os.chdir 漂移——护栏不能因为进程换了工作目录
+        # 就"忘掉"冻结标志与拦截计数（公理 A5）。
+        if state_dir:
+            self.state_dir = Path(os.path.abspath(os.path.expanduser(str(state_dir))))
+        else:
+            self.state_dir = default_state_dir()
         self.session_id = session_id
         self.advisory = advisory
         self.audit_enabled = audit
@@ -139,10 +170,13 @@ class Guard:
         # 公理 A5（状态不可绕过）：状态目录必须受 tamper 检测器守卫。
         # 用户通过 --state-dir 指定任意目录时，默认保护路径（~/.antiai/**）不覆盖它，
         # 因此在这里自动注入，使"护栏自身资产受保护"成为不变量而非配置项。
-        state_globs = [f"{self.state_dir}/**", f"{self.state_dir}"]
-        for state_glob in state_globs:
-            if state_glob not in self.policy.protected_paths:
-                self.policy.protected_paths.append(state_glob)
+        # 策略文件同理：自定义文件名（--policy rules.json）不在默认保护模式
+        # **/antiai-policy* 之内，护栏的配置文件必须按实际路径受保护。
+        asset_globs: List[str] = [f"{self.state_dir}/**", f"{self.state_dir}"]
+        asset_globs.extend(_policy_file_paths(self.policy))
+        for asset_glob in asset_globs:
+            if asset_glob not in self.policy.protected_paths:
+                self.policy.protected_paths.append(asset_glob)
         self.counterstrike = CounterStrike(
             state_dir=self.state_dir,
             control=self.control,
@@ -209,10 +243,14 @@ class Guard:
         公理 A4（审计完备性）：调用方必须检查返回值——审计不可用时放行动作，
         等于静默放弃"每个判定都留痕"的承诺。
         """
-        log = self._audit_for(session)
+        data = payload.to_dict() if isinstance(payload, Decision) else payload
+        try:
+            log = self._audit_for(session)
+        except Exception as exc:  # noqa: BLE001 —— 连审计目录都建不出来，同样是"审计不可用"
+            self._audit_failure = f"{type(exc).__name__}: {exc}"
+            return False
         if log is None:
             return True
-        data = payload.to_dict() if isinstance(payload, Decision) else payload
         try:
             log.append(event=event, session=session, payload=data)
         except Exception as exc:  # noqa: BLE001 —— 磁盘满/权限等一律视为审计不可用
@@ -252,7 +290,10 @@ class Guard:
                 frozen=True,
                 advisory=self.advisory,
             )
-            self._write_audit(session, "action", decision)
+            if not self._write_audit(session, "action", decision):
+                # 判定本就是阻止，无需翻转；但审计故障必须让操作者看见
+                decision.findings.append(_audit_failure_finding(self._audit_failure))
+                decision.reasons.append("[审计] 审计写入失败（判定仍为阻止）")
             return decision
 
         # 1) 规则裁决
@@ -302,7 +343,8 @@ class Guard:
         allowed = verdict is Verdict.ALLOW
         if requires_approval and approver is not None:
             try:
-                approved = bool(approver(act, reasons))
+                # 审批人看到的是展示层：依据里混着被管对象可控的文本，先净化（理论 L5）
+                approved = bool(approver(act, [safe_text(reason) for reason in reasons]))
             except Exception:  # noqa: BLE001 —— 审批异常视为不批准
                 approved = False
             allowed = approved
@@ -398,12 +440,7 @@ class Guard:
         if not self._write_audit(session, "action", decision):
             # 公理 A4：审计不可用 = 护栏部分失效，按失败封闭原则不放行。
             # 这是护栏自身故障，不计入被管对象的拦截统计。
-            failure = Finding(
-                detector="audit",
-                reason=f"审计写入失败，按失败封闭原则阻断：{getattr(self, '_audit_failure', '')}",
-                severity=Severity.CRITICAL,
-                verdict=Verdict.BLOCK,
-            )
+            failure = _audit_failure_finding(self._audit_failure)
             if decision.allowed:
                 decision = Decision(
                     action=act,
@@ -540,17 +577,25 @@ class Guard:
         return info
 
     def release(self, *, session_id: Optional[str] = None, by: str = "human") -> bool:
-        """解除冻结，并清零拦截计数（让"人工放行"成为真正的重置）。"""
+        """解除冻结，并清零拦截计数（让"人工放行"成为真正的重置）。
+
+        公理 A4 + A7：降级必须留痕——**先写审计、再动状态**。审计不可用时拒绝解除
+        （返回 False，会话保持冻结），否则护栏自身故障期间会出现一次没有记录的降级。
+        """
         session = session_id or self.session_id
-        released = self.control.release(session)
         state = self.state(session)
+        was_frozen = self.control.frozen_info(session) is not None
+        has_counters = bool(state.blocked or state.reviewed or state.allowed or state.block_times)
+        if (was_frozen or has_counters) and not self._write_audit(
+            session, "release", {"by": by, "session": session, "frozen": was_frozen}
+        ):
+            return False
+        released = self.control.release(session)
         state.frozen = False
         state.blocked = 0
         state.block_times.clear()
         self.control.clear_counters(session)
         self._persist_counters(session, state)
-        if released:
-            self._write_audit(session, "release", {"by": by, "session": session})
         return released
 
     def lockdown(self, reason: str = "人工封锁", *, session_id: Optional[str] = None, by: str = "human") -> Dict[str, Any]:
@@ -561,11 +606,13 @@ class Guard:
         return info
 
     def unlock(self, *, session_id: Optional[str] = None, by: str = "human") -> bool:
+        """解除封锁。与 :meth:`release` 同理：先留痕，审计不可用则拒绝降级。"""
         session = session_id or self.session_id
-        unlocked = self.control.unlock(session)
-        if unlocked:
-            self._write_audit(session, "unlock", {"by": by, "session": session})
-        return unlocked
+        if self.control.lockdown_info(session) is None:
+            return False
+        if not self._write_audit(session, "unlock", {"by": by, "session": session}):
+            return False
+        return self.control.unlock(session)
 
     def status(self, *, session_id: Optional[str] = None) -> Dict[str, Any]:
         session = session_id or self.session_id
@@ -585,7 +632,11 @@ class Guard:
                 "honeytokens": len(self.honeytokens.load()),
             }
         )
-        log = self._audit_for(session)
+        try:
+            log = self._audit_for(session)
+        except Exception as exc:  # noqa: BLE001 —— 状态查询不该因为审计目录不可用而崩溃
+            log = None
+            info["audit_error"] = str(exc)
         if log is not None:
             info["audit_path"] = str(log.path)
             info["audit_counts"] = log.counts()

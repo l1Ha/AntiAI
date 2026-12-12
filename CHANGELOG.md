@@ -4,6 +4,72 @@
 
 ---
 
+## [0.5.0] - 2026-12-12
+
+### 新增：第二轮理论反查（THEORY.md §9）
+这一轮的问法是"被管对象能不能**利用护栏本身**"。用公理逐条对照代码，修复七个
+理论-实现差距与三处文档失实，并新增公理 **A8（反制参数不可被操控）**。
+
+### 修复
+- **A8 反制武器化**：`quarantine` 曾只做词法通配检查就移动文件。被管对象在工作区建一个
+  符号链接目录（`ws/.aws -> ~/project`）再故意触发拦截，就能让护栏替它把清单外的文件移走。
+  现在目标路径先 `realpath` 规范化，真实路径必须仍在清单内，且不得是护栏自身资产；
+  `antiai quarantine restore` 的条目名不再允许带路径分隔符。
+- **P5 隔离条目撞车丢文件**：条目名是"秒级时间戳 + 文件名"，同一秒内隔离两个同名文件
+  （多会话、`repeat` 规则）时后一个覆盖前一个，被隔离的文件就此丢失。现在条目名用原子
+  `mkdir` 占位，撞车时追加序号。
+- **P3 / L4 蜜罐路径级触发**：命令文本通道曾只做绝对路径子串匹配——
+  `cat ~/antiai-honeypot/.env`、相对路径写法全部漏掉；两条通道都不认识符号链接与
+  硬链接别名。现在按规范化后的真实路径与 设备号+inode 比对，命令文本按 shell
+  分隔符切分后逐段识别；诱饵登记时路径一律绝对化。
+- **A5 策略文件、相对路径与裸相对名**：自定义文件名的策略文件（`--policy rules.json`）
+  不在默认保护模式内，现在与状态目录一样自动注入受保护路径（符号链接时同时保护真实
+  路径）；相对的 `state_dir` 会随 `os.chdir` 漂移，现在构造时一律绝对化。此外，tamper
+  从命令文本提取路径时只认带 `/`、`./`、`~` 的片段——`cat rules.json`、
+  `rm -rf guard-state`、`cat guard-state/audit/x.jsonl` 这类裸相对名完全不被识别。现在
+  裸相对名（当前目录下真实存在时）、`$HOME/...` 环境变量形式与 `--file=/x` 形态都会
+  被还原成绝对路径核对；远程 URL 不再被误当作本地路径。
+- **A4 降级先留痕**：审计写入失败时 `release` / `unlock` / `resume-all` 曾照常执行，
+  留下一笔没有记录的降级。现在先写审计再动状态，写不进去就拒绝解除。审计目录建不出来
+  时 `evaluate` 返回阻断判定（带 `audit` 发现），不再抛异常丢失判定。
+- **L5 展示层注入**：动作里的终端控制符与双向覆盖符曾原样打印到终端、审批界面与事件
+  报告，被管对象可以伪造"已放行"的显示。新增 `antiai/display.py`：所有给人看的输出先
+  净化（`Action.describe()`、`Decision.reason_text`、CLI、事件报告、传给 approver 的依据）；
+  审计日志与 JSON 保留原文供取证。
+- **L3 审计锚定**：无密钥哈希链发现不了尾部截断与整链重写。新增 `antiai log --head`
+  （导出链头）与 `--anchor <hash>`（要求锚点仍在链中），以及
+  `AuditLog.head()` / `AuditLog.contains_hash()`。锚点输入按失败封闭处理：空串（变量
+  没赋值）、全零的创世哈希、格式错误的哈希一律不通过，并且不会把拼写错误报成
+  "审计被篡改"。
+- **README 示例配置**：反制规则的 `paths` 被写在规则顶层（它是 `when` 的条件键），
+  照抄后"限定作用范围"实际不生效。已更正，并且 `antiai validate` 现在会把反制规则里的
+  未知字段报为错误。
+
+### 新增
+- 导出 `safe_text` / `safe_block` / `safe_json` / `safe_markdown` / `safe_code`，
+  供自行渲染审批界面或转发告警的部署侧使用。
+- 补上 `TestTerminateMinimization`（v0.4.0 的 `terminate` 进程树排除此前没有专门测试）；
+  新增 `tests/test_docs.py`（文档引用的测试名必须真实存在）与 `tests/test_examples.py`
+  （CI 实际执行每一个示例脚本）。
+- 修复 `examples/quickstart.py`：自 v0.2.0（反制默认开启）起，示例里的篡改尝试触发封锁
+  反制，后续正常操作被拦、三次拦截后自动冻结，脚本以 `SessionFrozen` 崩溃。现在示例按
+  "攻击 → 护栏还击 → 人工解除 → 继续正常作业"的顺序演示，可重复运行。
+
+### 变更
+- `Guard.release()` 在审计不可用时返回 `False` 且会话保持冻结（此前无条件执行）；
+  `Guard.unlock()` 同理。
+- `antiai release` / `unlock` / `resume-all` 的控制审计记录先于状态变更写入
+  （记录字段相应改为 `frozen_before` / `locked_before` / `stop_before`）。
+- `Action.describe()` 与 `Decision.reason_text` 现在是净化后的展示文本；原始内容在
+  `action.command` / `decision.reasons` 与审计记录里。
+- CLI 的 JSON 输出把 DEL / C1 控制符与双向控制符写成 `\uXXXX`（解析结果不变）。
+- 隔离条目 `meta.json` 的 `original_path` 记录规范化后的真实路径；
+  `HoneytokenRegistry.register()` 登记绝对路径。
+- 策略文件自动受保护：通过受护栏约束的工具读取策略文件现在会命中 `tamper`。
+- `validate_policy` 对反制规则里的未知字段报错（此前静默忽略）。
+
+---
+
 ## [0.4.1] - 2026-11-12
 
 ### 新增

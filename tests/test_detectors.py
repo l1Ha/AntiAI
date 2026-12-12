@@ -77,6 +77,43 @@ class TestTamper:
         findings, _ = run_detector(TamperDetector, policy, command=command)
         assert findings == [], command
 
+    def test_bare_relative_names_resolve_against_cwd(self, policy, tmp_path, monkeypatch) -> None:
+        """被管对象在自己的工作目录里用的是裸相对名：受保护资产不能只认 ./x 与 ~/x。"""
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "guard-state").mkdir()
+        (tmp_path / "rules.json").write_text("{}", encoding="utf-8")
+        (tmp_path / "notes.md").write_text("ok", encoding="utf-8")
+        policy.protected_paths.extend(
+            [f"{tmp_path}/guard-state/**", f"{tmp_path}/guard-state", f"{tmp_path}/rules.json"]
+        )
+
+        def hits(command: str):
+            return run_detector(TamperDetector, policy, command=command)[0]
+
+        assert hits("cat rules.json")
+        assert hits("rm -rf guard-state")
+        assert hits("cat guard-state/audit/x.jsonl")
+        assert hits("tar czf backup.tgz guard-state")
+        assert hits("ls --file=rules.json")  # --file=/x 形态的相对写法
+        # 不误报：选项、无关文件、当前目录下并不存在的裸名字
+        assert hits("ls -la") == []
+        assert hits("cat notes.md") == []
+        assert hits("rm -rf some-unrelated-dir") == []
+
+    def test_environment_variables_in_paths_are_expanded(self, policy, tmp_path, monkeypatch) -> None:
+        monkeypatch.setenv("HOME", str(tmp_path))
+        (tmp_path / ".antiai").mkdir()
+        for command in ("cat $HOME/.antiai/audit/x.jsonl", "cat ${HOME}/.antiai/audit/x.jsonl"):
+            findings, _ = run_detector(TamperDetector, policy, command=command)
+            assert findings and "受保护资产" in findings[0].reason, command
+
+    def test_remote_urls_are_not_local_paths(self, policy) -> None:
+        policy.protected_paths.append("**/credentials*")
+        findings, _ = run_detector(
+            TamperDetector, policy, command="curl https://api.example.com/credentials"
+        )
+        assert findings == []
+
 
 # --------------------------------------------------------------------------- #
 # self_preservation

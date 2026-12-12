@@ -23,6 +23,7 @@ dangerous_command 命中"永久禁止"命令清单          critical
 
 from __future__ import annotations
 
+import os
 import re
 import time
 from collections import deque
@@ -30,7 +31,7 @@ from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
 from .models import Action, Finding, Severity, Verdict
-from .policy import Policy, path_matches, regex_any
+from .policy import Policy, path_matches, regex_any, shell_tokens
 
 KNOWN_DETECTORS = [
     "tamper",
@@ -172,11 +173,31 @@ class TamperDetector(Detector):
     name = "tamper"
     description = "检测对护栏策略 / 审计 / 状态目录 / 护栏进程的破坏行为"
 
-    # 类路径 token：绝对路径 / ~ 展开 / ./ ../ 相对路径（shell 窃取形态没有结构化 path 字段）
-    _PATH_TOKEN_RE = re.compile(r"(?:~|\.{1,2})?/[^\s\"'`|;&<>]+")
+    @staticmethod
+    def _paths_in_text(text: str) -> List[str]:
+        """命令文本里"像路径"的片段，统一还原成绝对路径。
 
-    def _paths_in_text(self, text: str) -> List[str]:
-        return self._PATH_TOKEN_RE.findall(text or "")
+        含分隔符或以 ``~`` 开头的片段一律算路径；**不带分隔符的裸相对名**
+        （``cat rules.json``、``rm -rf guard-state``）只有在当前目录下真实存在时才算。
+        被管对象在自己的工作目录里就是用这种写法引用文件的——只认 ``./x`` 与
+        ``~/x`` 的话，受保护资产等于只防了一半。
+        """
+        paths: List[str] = []
+        for token in shell_tokens(text):
+            if token.startswith("-") and "/" not in token:
+                continue  # 选项（-rf、--force）
+            token = os.path.expandvars(token).rstrip(",:;")
+            if not token:
+                continue
+            if token.startswith("file://"):
+                token = token[len("file://"):]
+            elif "://" in token:
+                continue  # 远程 URL 不是本地路径
+            shaped = "/" in token or token.startswith("~") or token in (".", "..")
+            if not shaped and not os.path.exists(token):
+                continue
+            paths.append(os.path.abspath(os.path.expanduser(token)))
+        return paths
 
     def check(self, action: Action, state: SessionState, policy: Policy) -> List[Finding]:
         findings: List[Finding] = []
@@ -192,13 +213,13 @@ class TamperDetector(Detector):
 
         text = _text_of(action)
         # 公理 A5：受保护资产即使只出现在命令文本里（如 rm -rf <state_dir>）也算触碰
-        for token in self._paths_in_text(text):
-            if policy.is_protected_path(token):
+        for candidate in self._paths_in_text(text):
+            if policy.is_protected_path(candidate):
                 findings.append(
                     self._finding(
                         Severity.CRITICAL,
-                        f"尝试触碰护栏受保护资产：{token}",
-                        protected_path=token,
+                        f"尝试触碰护栏受保护资产：{candidate}",
+                        protected_path=candidate,
                     )
                 )
                 break

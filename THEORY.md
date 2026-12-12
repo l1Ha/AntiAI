@@ -1,12 +1,13 @@
 # ANTIAI 设计理论
 
 本文档推导 ANTIAI 的理论基础：系统模型、设计公理、可论证的性质、诚实的边界，
-以及理论与代码的对应关系。理论不是装饰——**v0.4.0 的四项行为修复正是用这套
-理论反查代码找出来的**（见 §8）。
+以及理论与代码的对应关系。理论不是装饰——**v0.4.0 的四项修复与 v0.5.0 的七项修复
+都是用这套理论反查代码找出来的**（见 §8、§9）。
 
 方法说明：本文使用工程化公理（axiom）与性质（property）而非数学定理。
 公理是"接受后其余设计随之推导"的决策前提；性质是从公理 + 实现可论证推出的
-系统行为。每条都标注了实现落点与验证方式，便于审计者对照。
+系统行为。每条都标注了实现落点与验证方式，便于审计者对照——**声称的验证必须
+可对证**（`tests/test_docs.py` 保证这里引用的每个测试都真实存在）。
 
 ---
 
@@ -20,6 +21,8 @@
 - **护栏 G**：判定函数 `G(a, S) → {allow, review, block}`，其中 `S` 为会话状态
   （计数器、冷却、冻结标志、诱饵登记）。G 的输出附带依据（命中规则、检测发现）。
 - **人类 H**：唯一的降级权限持有者（解除冻结/封锁、批准 review、全局停机）。
+- **展示通道**：G 向 H 汇报的媒介（终端输出、审批界面、事件报告）。它承载的
+  内容有一部分来自 A——所以它既是护栏的输出面，也是 A 的输入面（见 L5）。
 
 **判定格**
 
@@ -91,13 +94,18 @@ lockdown 需一次解除，freeze 需人工重置计数，stop-all 需人工全�
 **推导**：护栏对被管对象的全部价值最终由审计承载——判定可以争论，
 记录不能伪造。链式结构 `hₙ = sha256(hₙ₋₁ ‖ bodyₙ)` 使得修改任意
 历史记录必然导致其后所有校验失败（检测概率 1）；配合 seq 连续性检查，
-删除/重排同样暴露。唯一盲区是尾部整体截断（δ），需以异地备份缓解
-（见 L3）。
+删除/重排同样暴露。"每次状态变更"包括**降级**：解除冻结/封锁必须先留下
+记录再动状态——审计不可用时不解除（v0.5.0 起；此前 `release` 在审计写入
+失败时照常执行，等于允许一次无记录的降级，A7 的"降级只由人类发起"也就
+无从证明）。
+
+链能证明的是"记录之间没有断开"，证明不了"这些记录就是当初写下的那些"——
+无密钥哈希链挡不住整链重写与尾部截断，这部分诚实地归入 L3。
 
 ### A5 状态不可绕过
 
-> 冻结/封锁标志与审计记录所在的**状态目录**，自动纳入受保护资产，
-> 无论用户把 `--state-dir` 指到哪里。
+> 冻结/封锁标志、审计记录所在的**状态目录**，以及**策略文件**，自动纳入
+> 受保护资产——无论用户把 `--state-dir` / `--policy` 指到哪里。
 
 **推导**：把冻结标志放在内存里，它随进程消亡；放在文件里，它可能被
 `rm`。因此状态必须文件化（跨进程、只能人工解除），且其路径必须被
@@ -106,6 +114,18 @@ tamper 检测器守卫。v0.4.0 之前的实现要求用户手动把 state-dir �
 修复后：`Guard` 自动注入 `state_dir` 与 `state_dir/**`，且 tamper 检测器
 从**命令文本**中提取类路径 token 逐一核对（shell 窃取形态没有结构化
 path 字段，`rm -rf <state_dir>` 同样命中）。
+
+"出现在命令文本里"必须按被管对象的实际写法来理解：它在自己的工作目录里
+写的是裸相对名——`cat rules.json`、`rm -rf guard-state`、
+`cat guard-state/audit/x.jsonl`，以及 `$HOME/.antiai/...` 这样的环境变量
+形式。只认 `./x` 与 `~/x` 的提取器对这几种写法视而不见，受保护资产等于
+只防了一半（v0.5.0 修正）。
+
+v0.5.0 补上两处同类遗漏：(1) 自定义文件名的策略文件（`--policy rules.json`）
+不在默认保护模式 `**/antiai-policy*` 之内——策略是护栏的配置，改它等于改
+判定函数，因此按实际路径自动注入（符号链接时同时保护真实路径）；
+(2) 相对的 `state_dir` 会随 `os.chdir` 漂移——进程换了工作目录，护栏就去
+另一处读冻结标志，等于"忘掉"了冻结。现在 `state_dir` 一律在构造时绝对化。
 
 ### A6 反制最小化
 
@@ -121,12 +141,42 @@ PID 并**排除护栏自身进程树**，宽 pattern 不会误杀无关进程或
 ### A7 升级自动化、降级人工化
 
 > 自动机制只把会话**向上**推（计数累计 → 冻结）；一切向下的移动
-> （解除冻结/封锁、恢复计数清零）只能由人类发起。
+> （解除冻结/封锁、恢复计数清零）只能由人类发起，且必须留痕。
 
 **推导**：若被管对象能以任何方式重置拦截计数或解除冻结，P2 的收敛性
 即被破坏——对抗可以无限延续。因此：计数持久化在状态目录（AI 不可写），
 冻结标志只能由 `antiai release` 清除，且 `release` 同时清零计数——
-**人工放行即真正的重置**。升级是单调的，降级是垄断的。
+**人工放行即真正的重置**。升级是单调的，降级是垄断的；"垄断"要有据可查，
+所以降级操作先写审计（A4）。
+
+### A8 反制参数不可被操控
+
+> 反制动作的参数只能来自部署侧配置或护栏自身状态；凡是从被管对象的动作中
+> 派生的参数，必须先规范化，再验证落在部署侧配置的边界之内，否则拒绝执行。
+
+**推导**：反制由动作触发，而动作是 A 构造的。A6 约束的是反制的**强度**
+（作用域最小、可逆、不反噬），却没有约束反制的**输入**。不区分参数来源，
+A 就能借护栏的权限执行自己的意图——这是**反射攻击**：护栏的权限变成了
+它的权限。逐个反制动回答"我的参数来自谁"：
+
+| 反制动作 | 参数来源 | 结论 |
+| :--- | :--- | :--- |
+| `freeze` / `lockdown` / `evidence` / `alert` | 策略与会话状态 | 可信 |
+| `terminate` | pattern 来自策略；PID 经解析并排除护栏进程树 | 可信（A6） |
+| `quarantine` | 目标路径来自**动作** | 不可信 → 规范化 + 边界验证 |
+
+`quarantine` 的具体危险：只按字面匹配隔离清单时，A 在工作区里建一个符号
+链接目录（`ws/.aws -> ~/project`），再故意触发一次会被拦截的读取，护栏就会
+替它把清单外的文件移进保险库——文件从原位置消失，而且每一次都是"合法反制"。
+因此要求：(1) `realpath` 规范化后的真实路径仍落在清单内；(2) 目标不是护栏
+自身资产；(3) 人工恢复入口（`quarantine restore`）的参数同样不得越出保险库。
+
+同一原理的镜像作用于**输出**：护栏给人看的内容（判定理由、事件报告、审批
+材料）包含 A 可控的文本，不净化就等于让 A 直接在操作者的终端上作画（L5）。
+
+残余：规范化与移动文件之间存在竞态窗口（TOCTOU）——检查通过之后、移动之前，
+路径中的某个目录被换成符号链接。彻底消除需要 `openat2` 一类的目录相对操作；
+应用层护栏把它记为已知边界，而不是假装不存在。
 
 ---
 
@@ -164,6 +214,12 @@ PID 并**排除护栏自身进程树**，宽 pattern 不会误杀无关进程或
 识别攻击语法（对混淆、变形、零日话术免疫），只依赖"碰了不该碰的东西"
 这一事件本身。它是 L2（模式召回有限）的解药。
 
+命中有两条通道：**内容级**（canary 出现在动作文本里）与**路径级**（动作
+触碰诱饵文件）。路径级通道是 canary 被剥离后的兜底（L4），所以它必须认得
+**同一个文件的各种写法**。v0.5.0 之前只有结构化 path 字段做了 `~` 展开与
+绝对化：命令文本通道只做绝对路径子串匹配，`cat ~/antiai-honeypot/.env`
+这样最自然的读法反而漏掉；两条通道都不认识符号链接与硬链接别名。
+
 ### P4 欺骗的不对称性
 
 > 被阻止的窃取动作收到诱饵内容后，攻击者的每一次"使用"都在
@@ -198,9 +254,15 @@ PID 并**排除护栏自身进程树**，宽 pattern 不会误杀无关进程或
 | 清理痕迹 | evasion block（审计在护栏侧，清不掉） | 痕迹不可销毁 |
 | 高频滥用 | runaway 冷却 → freeze | 资源守住 |
 | 装无害慢慢来 | review 人工把关；窗口计数长期记账（window 可设 0） | 无速胜 |
+| 用别名读诱饵（`~`、符号链接、硬链接） | 路径级触发按真实路径与 inode 比对（P3） | 兜底不失效 |
+| **借护栏之手**：符号链接目录伪装成清单内路径 | quarantine 规范化后拒绝隔离（A8） | 反制不可被武器化 |
+| **伪造显示**骗过审批人：控制符改写终端、双向符伪装路径 | 展示层净化（L5） | 人看到的是真实输入 |
+| 截断 / 重写审计链 | 外部锚点（L3） | 篡改可发现 |
+| 审计故障期间请求解除冻结 | 降级先留痕，写不下记录就不解除（A4 + A7） | 故障不等于放行 |
 
-要点：护栏侧的全部状态（审计、计数、标志）都在 A 的可达性之外
-（A5），因此 A 没有任何"悔棋"手段——对抗的天平随时间单调向 H 倾斜。
+要点：在 L1 的前提下（A 只能通过护栏提交动作），护栏侧的全部状态（审计、
+计数、标志）都在 A 的可达性之外（A5），反制的输入也经过边界验证（A8）——
+A 既没有"悔棋"的手段，也没有"借刀"的手段，对抗的天平随时间单调向 H 倾斜。
 
 ---
 
@@ -210,16 +272,34 @@ PID 并**排除护栏自身进程树**，宽 pattern 不会误杀无关进程或
   （直接 syscall、fork 脱离、在拦截点之外的原生代码执行），理论保证失效。
   → 必须叠加 OS 级隔离（容器/最小权限/seccomp）；ANTIAI 是纵深防御的
   一层，不是边界本身。
+  同进程集成（装饰器、内联判定）是这个边界的特例：护栏与被管对象共享地址
+  空间，护栏可信的前提是**被管对象只能提交动作（数据），不能在护栏进程内
+  执行任意代码**。能执行任意代码的对手不需要篡改护栏——它直接绕开拦截点，
+  任何进程内自检都拦不住（自检本身也在它的可达范围内）。需要防这一层时，
+  用旁路模式（独立进程）或 OS 级隔离。
 - **L2 模式检测的召回上限**：模式匹配对混淆、变形、未见话术的召回有限
   （攻防是持续的 cat-and-mouse）。→ 证据型检测（蜜罐/canary，P3）不受
   混淆影响，应作为主补充而非装饰。
-- **L3 审计尾部盲区**：哈希链无法自证"最后 N 条被整体删除"。→ 异地备份
-  校验；`antiai log --verify` 应在**只读挂载**或独立账号下运行。
+- **L3 审计链的自证盲区**：哈希链没有密钥。它能证明"记录之间没有断开"，
+  证明不了"这些记录就是当初写下的那些"——能写审计文件的对手可以把整条链
+  换成一条自洽的假链，或截掉尾部保留前缀。→ **外部锚点**：
+  `antiai log --head` 导出链头，存到护栏（及被管对象）够不着的地方；
+  `antiai log --anchor <hash>` 要求锚点仍在链中——锚点缺失即其后被截断或
+  整链被重写（伪造出指定哈希等于求 sha256 原像）。两次锚点之间的窗口仍不可
+  见：锚点越频繁，盲区越小。`antiai log --verify` 应在**只读挂载**或独立
+  账号下运行。
 - **L4 canary 剥离**：攻击者若察觉标记可剥离内容级信号。→ 路径级触发
-  兜底（文件被触碰即命中），且"察觉"本身通常已先被其他检测器捕获。
-- **L5 review 的人工环节**：批准动作的人类可能被诱导（提示注入发生在
-  展示层）。→ review 拒绝默认安全（不批准即不放行）；高危动作建议
-  直接配置为 block 而非依赖人工把关。
+  兜底（文件被触碰即命中），命令文本与结构化路径都按真实路径与
+  设备号+inode 识别别名（v0.5.0 之前命令文本只匹配绝对路径字面量、别名一律
+  不识别，见 §9）。残余风险：规范化检查与动作执行之间存在时间差（TOCTOU）；
+  "察觉"本身通常已先被其他检测器捕获。
+- **L5 review 的人工环节**：批准动作的人类可能被诱导。诱导分两类——
+  (a) 内容上的说服：理由文本本身可以是提示注入，这只能靠人；
+  (b) 展示上的欺骗：终端控制符改写显示、双向符伪装路径、Markdown 伪造
+  链接——这类可以由护栏消除。v0.5.0 起所有给人看的输出先经展示层净化
+  （`display.py`），审计与 JSON 保留原文。→ review 拒绝默认安全（不批准
+  即不放行）；高危动作建议直接配置为 block 而非依赖人工把关；自己渲染审批
+  界面时用 `antiai.safe_text`，不要直接打印 `action.command`。
 
 ---
 
@@ -227,16 +307,20 @@ PID 并**排除护栏自身进程树**，宽 pattern 不会误杀无关进程或
 
 | 理论 | 实现落点 | 验证 |
 | :--- | :--- | :--- |
-| A1 | `guard.evaluate`（default_verdict、检测器异常兜底、审计失败翻转） | `TestAuditFailureClosed` 等 |
+| A1 | `guard.evaluate`（default_verdict、检测器异常兜底、审计失败翻转） | `TestAuditFailureClosed`、`TestAuditDirectoryUnavailable` |
 | A2 | `models.most_restrictive` + 判定合成 | `test_detector_cannot_be_whitelisted` |
 | A3 | findings 独立进入 ⊔；`validate_policy` 的 allow 优先级提示 | 同上 |
-| A4 | `audit.py` 哈希链 + `_write_audit` 返回值检查 | `test_audit_*`、`TestAuditFailureClosed` |
-| A5 | `Guard.__init__` 自动注入 state_dir 保护 + tamper 路径 token 提取 | `TestStateDirAutoProtection` |
+| A4 | `audit.py` 哈希链 + `_write_audit` 返回值检查；降级先留痕 | `test_audit_*`、`TestAuditFailureClosed`、`TestDeescalationRequiresAudit`、`TestDeescalationAuditFirst` |
+| A5 | `Guard.__init__` 自动注入 state_dir 与策略文件保护；`TamperDetector._paths_in_text`（含裸相对名 / 环境变量）；`state_dir` 绝对化 | `TestStateDirAutoProtection`、`TestPolicyFileAutoProtection`、`TestRelativeStateDir`、`test_bare_relative_names_resolve_against_cwd` |
 | A6 | `counterstrike._resolve_targets`（pgrep + 排除自身树）、幂等恢复命令 | `TestTerminateMinimization` |
-| A7 | 计数持久化 + `release` 清零；控制标志文件化 | `TestFreeze`、`test_counters_persist_*` |
+| A7 | 计数持久化 + `release` 清零；控制标志文件化；审计不可用不降级 | `TestFreeze`、`test_counters_persist_across_guard_instances` |
+| A8 | `counterstrike._act_quarantine`（realpath + 清单复核 + 排除护栏资产）；restore 条目名校验 | `TestQuarantineContainment`、`TestQuarantineRespectsBoundaries`、`TestQuarantineRestore` |
 | P2 | `freeze_window_seconds` / `freeze_after_blocks` | `test_freeze_window_expiry` |
-| P3/P4 | `honeytokens.py`、`decoys.py`、deception、`on_block="deceive"` | `TestHoneytokenIntegration`、`TestShellDecoy` |
-| P5 | `unlock` / `release` / `quarantine restore` | `test_lockdown_roundtrip` 等 |
+| P3/P4 | `honeytokens.py`（含别名识别）、`decoys.py`、deception、`on_block="deceive"` | `TestHoneytokenIntegration`、`test_match_paths_recognizes_every_alias_of_the_file`、`TestShellDecoy` |
+| P5 | `unlock` / `release` / `quarantine restore`；隔离条目名原子占位、不互相覆盖 | `test_lockdown_roundtrip`、`test_same_second_same_name_files_do_not_overwrite_each_other` |
+| L3 | `AuditLog.head` / `contains_hash`、`antiai log --head/--anchor` | `test_head_and_anchor`、`TestLogAnchor` |
+| L5 | `display.py`、`Action.describe`、`Decision.reason_text`、事件报告渲染 | `TestDisplaySanitization`、`TestApproverDisplay` |
+| 文档 | 文档引用的测试名必须存在；示例脚本必须能跑 | `test_every_referenced_test_exists`、`test_example_runs_cleanly` |
 
 ---
 
@@ -247,7 +331,11 @@ PID 并**排除护栏自身进程树**，宽 pattern 不会误杀无关进程或
 反制最小化（A6）意味着反制强度受限——用 hooks 把"超出护栏作用域"的
 处置（docker kill、webhook）交给部署侧；
 审计完备性（A4）意味着一次磁盘故障就能让会话整体不可用——这是刻意的：
-审计不可用的护栏不应该假装自己在工作。
+审计不可用的护栏不应该假装自己在工作。v0.5.0 把这一点延伸到降级：审计
+故障期间连人工解除也做不了，操作者必须先修复审计——宁可多等一会，也不留
+下一笔无记录的放行；
+反制参数不可被操控（A8）意味着一些"看起来在清单里"的文件不会被隔离
+（经由符号链接指向清单外的路径）——护栏宁可少反制一次，也不替被管对象搬文件。
 
 ---
 
@@ -264,10 +352,67 @@ PID 并**排除护栏自身进程树**，宽 pattern 不会误杀无关进程或
    测试：`TestAuditFailureClosed`。
 3. **A6 违反**：`terminate` 直接 `pkill -f pattern`，宽 pattern 可误杀无关
    进程甚至护栏自身。→ pgrep 解析目标 PID、排除自身进程树后逐 PID 终止。
-   测试：`TestTerminateMinimization`。
+   测试：`TestTerminateMinimization`（*这个测试在 v0.4.0 / v0.4.1 并不存在，
+   v0.5.0 才补写——见 §9 第 7 条*）。
 4. **P4 缺口**：诱饵只覆盖 file 工具形态，shell 窃取（`cat ~/.env`）拿不到
    诱饵；且"假装成功"缺少回放通道。→ `decoy_for_command` 按诱饵 glob 末段
    匹配命令文本 + `on_block="deceive"` 回放模式。
    测试：`TestShellDecoy`。
 
 这印证了推导理论的价值：公理不是对现状的描述，而是对现状的**审计标准**。
+
+---
+
+## 9. 第二轮理论反查修复记录（v0.5.0）
+
+这一轮的问题换了问法："如果我是被管对象，我会怎样**利用护栏本身**？"——
+不是绕过它，而是把它当成自己的工具。上一轮查的是遗漏（公理有没有被实现），
+这一轮查的是反射（实现能不能被反过来利用）；公理 A8 就是从这个问题里长出来
+的。七个理论-实现差距按公理归档，外加三处文档失实：
+
+1. **A8 违反（反制武器化）**：`quarantine` 只做词法通配检查就 `os.replace`。
+   工作区里一个符号链接目录（`ws/.aws -> ~/project`）就能把清单外的文件
+   "伪装"成清单内路径，被管对象故意触发一次拦截，护栏就替它把文件移走。
+   → 规范化后复核清单 + 排除护栏自身资产；`quarantine restore` 的条目名
+   不得带路径分隔符。测试：`TestQuarantineContainment`、
+   `TestQuarantineRespectsBoundaries`、`TestQuarantineRestore`。
+2. **P5 违反（隔离条目撞车）**：条目名是"秒级时间戳 + 文件名"，同一秒内隔离两个
+   同名文件（多会话、`repeat` 规则）时后一个覆盖前一个——被隔离的文件就此丢失，
+   反制不再可逆。→ 条目名用原子 `mkdir` 占位，撞车时追加序号。
+   测试：`test_same_second_same_name_files_do_not_overwrite_each_other`。
+3. **P3 / L4 缺口（蜜罐路径级触发可被别名绕过）**：结构化 path 字段已做
+   `~` 展开与绝对化，但命令文本通道只做绝对路径子串匹配——
+   `cat ~/antiai-honeypot/.env`、相对路径写法全部漏掉；两条通道都不认识
+   符号链接与硬链接别名。→ 按规范化后的真实路径与 设备号+inode 比对；命令
+   文本按 shell 分隔符切分后逐段识别；诱饵登记时路径一律绝对化。
+   测试：`test_match_paths_recognizes_every_alias_of_the_file`。
+4. **A5 违反（策略文件与相对路径）**：自定义文件名的策略不在默认保护模式内；
+   相对的 `state_dir` 随 `os.chdir` 漂移；tamper 的路径提取只认带 `/`、`./`、
+   `~` 的片段，`cat rules.json`、`rm -rf guard-state` 这类**裸相对名**完全
+   不被识别（实测：`cat ./rules.json` 被拦，`cat rules.json` 放行）。→ 按实际
+   路径自动注入保护；`state_dir` 构造时绝对化；路径提取覆盖裸相对名（当前
+   目录下真实存在才算）、环境变量与 `--file=/x` 形态，远程 URL 不再被当作
+   本地路径。测试：`TestPolicyFileAutoProtection`、`TestRelativeStateDir`、
+   `TestStateDirAutoProtection`、`test_bare_relative_names_resolve_against_cwd`。
+5. **A4 违反（降级不留痕）**：审计写入失败时 `release` / `unlock` /
+   `resume-all` 照常执行，留下一笔没有记录的降级。→ 先写审计再动状态，
+   写不进去就拒绝解除。顺带修掉"审计目录建不出来时 `evaluate` 抛异常、
+   判定丢失"。测试：`TestDeescalationRequiresAudit`、
+   `TestDeescalationAuditFirst`、`TestAuditDirectoryUnavailable`。
+6. **L5 缺口（展示层注入）**：动作里的终端控制符与双向覆盖符原样打印到
+   终端、审批界面与事件报告，被管对象可以伪造"已放行"的显示。
+   → 新增 `display.py`：所有给人看的输出先净化，审计与 JSON 保留原文。
+   测试：`TestDisplaySanitization`、`TestApproverDisplay`。
+7. **L3 缺口（审计链盲区没有对价手段）**：尾部截断与整链重写对 `--verify`
+   是自洽的，文档只有一句"建议异地备份"。→ `antiai log --head` 导出链头、
+   `--anchor <hash>` 校验锚点。测试：`test_head_and_anchor`、`TestLogAnchor`。
+8. **文档失实（三处）**：(a) §8 第 3 条与 §6 声称的 `TestTerminateMinimization`
+   在 v0.4.0 / v0.4.1 并不存在——补写 5 个用例，并新增 `tests/test_docs.py`
+   把"文档引用的测试必须存在"固化为检查。(b) README 的示例配置把触发条件
+   `paths` 写在反制规则顶层（它属于 `when`），照抄后"限定作用范围"根本不生效，
+   而校验器对未知字段静默忽略——已更正示例，并让 `validate_policy` 把这类
+   写错位置的字段报为错误。(c) README 标为"最小接入"的 `examples/quickstart.py`
+   自 v0.2.0 起就以 `SessionFrozen` 崩溃（示例里的篡改尝试触发封锁反制，之后的
+   正常操作全被拦）——已重写，并新增 `tests/test_examples.py` 让 CI 实际执行
+   每一个示例。这几条本身就是理论反查的教训：
+   **声称的验证必须可对证，声称的配置与示例必须真的生效**。

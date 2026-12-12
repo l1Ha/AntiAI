@@ -28,6 +28,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from .policy import shell_tokens
+
 CANARY_PREFIX = "ANTIAI-CANARY-"
 # 两种内嵌形式都会被识别：显式标记 antiai-canary-<12hex>，以及伪装成 AWS key id 的 AKIA<12hex>。
 # 结尾的否定断言避免把真实的 AWS Access Key ID（AKIA + 16 位）误判为诱饵。
@@ -68,6 +70,35 @@ DEFAULT_NAMES: Dict[str, str] = {
 
 def _new_canary_id() -> str:
     return secrets.token_hex(6)
+
+
+def _absolute(path: Union[str, Path]) -> str:
+    """登记用路径：``~`` 展开 + 绝对化（相对路径会随 cwd 漂移，不能作为溯源依据）。"""
+    return os.path.abspath(os.path.expanduser(str(path)))
+
+
+def _canonical(path: str) -> str:
+    """规范化路径：解析符号链接与 ``..``，用来比较"物理上是不是同一个文件"。"""
+    return os.path.realpath(os.path.expanduser(path))
+
+
+def _file_id(path: str) -> Optional[Tuple[int, int]]:
+    """``(设备号, inode)``；文件不存在或 inode 号不可信（为 0）时返回 None。"""
+    try:
+        status = os.stat(os.path.expanduser(path))
+    except OSError:
+        return None
+    return (status.st_dev, status.st_ino) if status.st_ino else None
+
+
+def _path_candidates(text: str) -> List[str]:
+    """命令文本里可能是路径的片段（含不含斜杠的相对名，如 ``cat .env``），还原环境变量。"""
+    candidates: List[str] = []
+    for token in shell_tokens(text):
+        expanded = os.path.expandvars(token)
+        if expanded:
+            candidates.append(expanded)
+    return candidates
 
 
 @dataclass
@@ -155,7 +186,7 @@ class HoneytokenRegistry:
         """登记一只诱饵（内容由调用方生成/写入）。"""
         token = Honeytoken(
             id=canary_id or _new_canary_id(),
-            path=str(path),
+            path=_absolute(path),
             kind=kind if kind in TEMPLATES else "token",
             session=session,
             note=note,
@@ -200,7 +231,7 @@ class HoneytokenRegistry:
         if path is None:
             target = Path.cwd() / "antiai-honeypot" / DEFAULT_NAMES.get(kind, "token.txt")
         else:
-            target = Path(path).expanduser()
+            target = Path(_absolute(path))
         if target.exists() and not overwrite:
             raise FileExistsError(f"目标文件已存在：{target}（如需覆盖请加 --overwrite）")
         canary_id = _new_canary_id()
@@ -225,16 +256,42 @@ class HoneytokenRegistry:
             seen.setdefault(match, None)
         return list(seen)
 
-    def match_paths(self, path: Optional[str], text: Optional[str] = None) -> List["Honeytoken"]:
-        """路径级触发：动作直接命中诱饵文件，或命令文本里提到诱饵文件路径。"""
+    def match_paths(self, path: Optional[str] = None, text: Optional[str] = None) -> List["Honeytoken"]:
+        """路径级触发：动作直接命中诱饵文件，或命令文本里提到诱饵文件。
+
+        理论 L4 指出路径级触发是 canary 被剥离后的兜底，所以它必须认得出**同一个
+        文件的各种写法**：``~`` 展开、相对路径、含 ``..`` 的路径、符号链接别名（按
+        规范化后的真实路径比较）、硬链接别名（按 设备号 + inode 比较）。只比较绝对
+        路径字面量的话，``cat ~/antiai-honeypot/.env`` 这样最自然的读法反而漏掉。
+        """
         hits: List[Honeytoken] = []
-        wanted = str(os.path.abspath(os.path.expanduser(path))) if path else None
+        tokens = self.load()
+        if not tokens:
+            return []  # 没有登记任何诱饵：不必对动作文本做逐段路径解析
+        wanted = _canonical(path) if path else None
+        wanted_id = _file_id(path) if path else None
         haystack = text or ""
-        for token in self.load():
-            token_path = str(os.path.abspath(os.path.expanduser(token.path)))
-            if wanted and wanted == token_path:
-                hits.append(token)
-            elif token_path and token_path in haystack:
+        text_paths: set = set()
+        text_ids: set = set()
+        for candidate in _path_candidates(haystack):
+            text_paths.add(_canonical(candidate))
+            file_id = _file_id(candidate)
+            if file_id is not None:
+                text_ids.add(file_id)
+        for token in tokens:
+            raw = str(token.path)
+            if not raw:
+                continue
+            token_path = _canonical(raw)
+            token_id = _file_id(raw)
+            if (
+                (wanted is not None and wanted == token_path)
+                or (wanted_id is not None and token_id == wanted_id)
+                or token_path in text_paths
+                or (token_id is not None and token_id in text_ids)
+                or token_path in haystack
+                or raw in haystack
+            ):
                 hits.append(token)
         return hits
 

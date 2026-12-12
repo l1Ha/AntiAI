@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from antiai.audit import AuditLog
+from antiai.audit import GENESIS_HASH, AuditLog
 from antiai.errors import AuditError
 
 
@@ -112,3 +112,23 @@ def test_tail(tmp_path: Path) -> None:
         log.append("action", payload={"index": index})
     tail = log.tail(2)
     assert [record["payload"]["index"] for record in tail] == [3, 4]
+
+
+def test_head_and_anchor(tmp_path: Path) -> None:
+    """理论 L3：链头可导出为锚点；锚点不在链里 = 锚点之后被截断，或整链被重写。"""
+    log = AuditLog(tmp_path / "s.jsonl")
+    assert log.head() == {"path": str(tmp_path / "s.jsonl"), "records": 0, "head": GENESIS_HASH}
+    log.append("action", payload={"verdict": "allow"})
+    log.append("action", payload={"verdict": "block"})
+    head = log.head()
+    assert head["records"] == 2 and head["head"] == log.read()[-1]["hash"]
+    assert log.contains_hash(head["head"]) is True
+    assert log.contains_hash("f" * 64) is False
+    # 创世哈希不是任何记录的哈希：锚定空链证明不了其后记录的真实性，不能算通过
+    assert log.contains_hash(GENESIS_HASH) is False
+
+    # 截断掉最后一条：链自洽，但锚点不见了
+    path = tmp_path / "s.jsonl"
+    path.write_text(path.read_text(encoding="utf-8").splitlines()[0] + "\n", encoding="utf-8")
+    assert AuditLog(path).verify()[0] is True
+    assert AuditLog(path).contains_hash(head["head"]) is False

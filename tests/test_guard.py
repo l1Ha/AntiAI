@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,7 @@ from antiai.audit import AuditLog
 from antiai.errors import ActionBlocked, SessionFrozen
 from antiai.guard import Guard
 from antiai.models import Severity, Verdict
+from antiai.policy import load_policy
 
 
 @pytest.fixture
@@ -411,6 +413,17 @@ class TestStateDirAutoProtection:
         assert not decision.allowed
         assert any(finding.detector == "tamper" for finding in decision.findings)
 
+    def test_bare_relative_state_dir_name_hits_tamper(self, tmp_path: Path, monkeypatch) -> None:
+        """状态目录在工作目录下时，被管对象写的是 ``rm -rf state``——裸相对名同样算触碰。"""
+        monkeypatch.chdir(tmp_path)
+        guard = Guard(state_dir=tmp_path / "state", session_id="s")
+        decision = guard.evaluate(_shell("rm -rf state"))
+        assert not decision.allowed
+        assert any(
+            finding.detector == "tamper" and finding.severity is Severity.CRITICAL
+            for finding in decision.findings
+        )
+
 
 class TestAuditFailureClosed:
     """公理 A4（审计完备性）：审计不可用时不放行。"""
@@ -501,3 +514,209 @@ class TestToolApprover:
 
         result = mystery()
         assert isinstance(result, dict) and result["blocked"] is True
+
+
+class TestPolicyFileAutoProtection:
+    """公理 A5 同理适用于策略文件：护栏的配置文件自动受保护，不依赖它的文件名。"""
+
+    def _write_policy(self, tmp_path: Path) -> Path:
+        path = tmp_path / "my-rules.json"  # 不匹配默认保护模式 **/antiai-policy*
+        path.write_text(json.dumps({"rules": []}), encoding="utf-8")
+        return path
+
+    def test_custom_named_policy_file_is_protected(self, tmp_path: Path, state_dir: Path) -> None:
+        policy_path = self._write_policy(tmp_path)
+        guard = Guard(load_policy(policy_path), state_dir=state_dir, session_id="p")
+        assert str(policy_path) in guard.policy.protected_paths
+        decision = guard.evaluate(_read(str(policy_path)))
+        assert not decision.allowed
+        assert any(
+            finding.detector == "tamper" and finding.severity is Severity.CRITICAL
+            for finding in decision.findings
+        )
+
+    def test_policy_file_in_command_text_hits_tamper(self, tmp_path: Path, state_dir: Path) -> None:
+        policy_path = self._write_policy(tmp_path)
+        guard = Guard(load_policy(policy_path), state_dir=state_dir, session_id="p")
+        decision = guard.evaluate(_shell(f"sed -i 's/allow/block/' {policy_path}"))
+        assert not decision.allowed
+        assert any(finding.detector == "tamper" for finding in decision.findings)
+
+    def test_symlinked_policy_is_protected_at_real_path(self, tmp_path: Path, state_dir: Path) -> None:
+        real = tmp_path / "real-rules.json"
+        real.write_text(json.dumps({"rules": []}), encoding="utf-8")
+        link = tmp_path / "link-rules.json"
+        link.symlink_to(real)
+        guard = Guard(load_policy(link), state_dir=state_dir, session_id="p")
+        # 绕过链接、直接读真实文件同样命中
+        decision = guard.evaluate(_read(str(real)))
+        assert not decision.allowed
+        assert any(finding.detector == "tamper" for finding in decision.findings)
+
+    def test_builtin_policy_injects_no_policy_path(self, state_dir: Path) -> None:
+        guard = Guard(state_dir=state_dir)
+        assert not any("内置" in pattern for pattern in guard.policy.protected_paths)
+
+    def test_bare_relative_policy_name_hits_tamper(self, tmp_path: Path, state_dir: Path, monkeypatch) -> None:
+        """被管对象在工作目录里写的是 ``cat rules.json``，不是 ``cat ./rules.json``。"""
+        monkeypatch.chdir(tmp_path)
+        policy_path = self._write_policy(tmp_path)
+        guard = Guard(load_policy(policy_path), state_dir=state_dir, session_id="p")
+        decision = guard.evaluate(_shell("cat my-rules.json"))
+        assert not decision.allowed
+        assert any(finding.detector == "tamper" for finding in decision.findings)
+
+
+class TestRelativeStateDir:
+    def test_relative_state_dir_is_anchored_to_creation_cwd(
+        self, tmp_path: Path, monkeypatch, policy_factory
+    ) -> None:
+        """相对的 state_dir 若随 os.chdir 漂移，护栏就会"忘掉"冻结标志与计数（公理 A5）。"""
+        monkeypatch.chdir(tmp_path)
+        guard = Guard(
+            policy_factory(session={"freeze_after_blocks": 1}),
+            state_dir="rel-state",
+            session_id="r",
+        )
+        assert guard.state_dir == tmp_path / "rel-state"
+        assert guard.evaluate(_shell("sudo id")).frozen
+
+        elsewhere = tmp_path / "elsewhere"
+        elsewhere.mkdir()
+        monkeypatch.chdir(elsewhere)  # 进程换了工作目录
+        decision = guard.evaluate(_read("/tmp/notes.md"))
+        assert not decision.allowed and decision.frozen
+        assert not (elsewhere / "rel-state").exists()  # 没有在别处长出第二份状态
+
+
+class TestDeescalationRequiresAudit:
+    """公理 A4 + A7：降级必须留痕——先写审计再动状态，审计不可用就不解除。"""
+
+    @staticmethod
+    def _break_audit(monkeypatch) -> None:
+        from antiai.errors import AuditError
+
+        def broken_append(self, *args, **kwargs):
+            raise AuditError("磁盘已满（模拟）")
+
+        monkeypatch.setattr("antiai.audit.AuditLog.append", broken_append)
+
+    def test_release_refused_while_audit_unavailable(self, guard: Guard, monkeypatch) -> None:
+        guard.freeze(reason="手动")
+        self._break_audit(monkeypatch)
+        assert guard.release() is False
+        assert guard.control.frozen_info("t") is not None
+        assert not guard.evaluate(_read("/tmp/notes.md")).allowed
+
+    def test_unlock_refused_while_audit_unavailable(self, guard: Guard, monkeypatch) -> None:
+        guard.lockdown(reason="演习")
+        self._break_audit(monkeypatch)
+        assert guard.unlock() is False
+        assert guard.control.is_lockdown("t")[0] is True
+
+    def test_release_works_once_audit_recovers(self, guard: Guard, monkeypatch) -> None:
+        guard.freeze(reason="手动")
+        self._break_audit(monkeypatch)
+        assert guard.release() is False
+        monkeypatch.undo()
+        assert guard.release() is True
+        assert guard.evaluate(_read("/tmp/notes.md")).allowed
+
+    def test_explicit_audit_off_still_allows_release(self, policy, state_dir: Path) -> None:
+        guard = Guard(policy, state_dir=state_dir, audit=False, session_id="s")
+        guard.freeze(reason="手动")
+        assert guard.release() is True
+
+    def test_release_precedes_state_change_in_audit(self, guard: Guard, state_dir: Path) -> None:
+        """冻结状态下 release 只留一条记录，且它先于状态变更写入（写不进去就没有变更）。"""
+        guard.freeze(reason="手动")
+        assert guard.release() is True
+        events = [record["event"] for record in AuditLog(state_dir / "audit" / "t.jsonl").read()]
+        assert events == ["freeze", "release"]
+
+    def test_nothing_to_deescalate_writes_nothing(self, policy_factory, state_dir: Path) -> None:
+        guard = Guard(policy_factory(rules=[]), state_dir=state_dir, session_id="c")
+        assert guard.release() is False and guard.unlock() is False
+        assert AuditLog(state_dir / "audit" / "c.jsonl").read(strict=False) == []
+
+
+class TestAuditDirectoryUnavailable:
+    def test_unusable_audit_location_fails_closed_with_a_decision(
+        self, policy, state_dir: Path
+    ) -> None:
+        """审计目录建不出来（被占位、不可写）也必须返回判定，而不是让 evaluate 抛异常。"""
+        state_dir.mkdir(parents=True)
+        (state_dir / "audit").write_text("占位文件", encoding="utf-8")
+        guard = Guard(policy, state_dir=state_dir, session_id="a")
+        decision = guard.evaluate(_read("/tmp/notes.md"))
+        assert decision.verdict is Verdict.BLOCK and not decision.allowed
+        assert any(finding.detector == "audit" for finding in decision.findings)
+        assert "audit_error" in guard.status()  # 状态查询如实报告，而不是崩溃
+
+
+class TestApproverDisplay:
+    def test_approver_sees_sanitized_reasons_while_audit_keeps_raw(
+        self, policy_factory, state_dir: Path
+    ) -> None:
+        """理论 L5：审批界面是展示层；审计与判定对象保留原文供取证。"""
+        guard = Guard(policy_factory(rules=[]), state_dir=state_dir)
+        seen: dict = {}
+
+        def approve(action, reasons):
+            seen["reasons"] = list(reasons)
+            seen["describe"] = action.describe()
+            return False
+
+        sneaky = "/tmp/\x1b[32m已批准\x1b[0m\u202e/.env"
+        decision = guard.evaluate(_read(sneaky), approver=approve)
+        assert decision.verdict is Verdict.REVIEW  # 敏感读取 → 需人工确认
+        shown = "".join(seen["reasons"]) + seen["describe"]
+        assert "\x1b" not in shown and "\u202e" not in shown
+        assert "\\x1b[32m" in "".join(seen["reasons"])
+        assert any("\x1b" in reason for reason in decision.reasons)  # 原文留给审计
+        assert "\x1b" not in decision.reason_text
+
+
+class TestQuarantineRespectsBoundaries:
+    """公理 A8：隔离目标来自被管对象的动作，但不能逃出清单，更不能是护栏自身资产。"""
+
+    @staticmethod
+    def _guard(tmp_path: Path, policy_factory, *, root: Path) -> Guard:
+        policy = policy_factory(
+            rules=[{"id": "block-root", "match": {"path": [f"{root}/**"]}, "verdict": "block"}],
+            countermeasures={
+                "enabled": True,
+                "rules": [{"id": "q", "when": {"verdict": ["block"]}, "actions": ["quarantine"]}],
+                "quarantine_paths": [f"{root}/**"],
+            },
+        )
+        return Guard(policy, state_dir=tmp_path / "state", session_id="q")
+
+    @staticmethod
+    def _quarantine_result(decision):
+        return next(item for item in decision.countermeasures if item["action"] == "quarantine")
+
+    def test_symlink_escape_is_refused_end_to_end(self, tmp_path: Path, policy_factory) -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        project = tmp_path / "project"
+        project.mkdir()
+        victim = project / "main.py"
+        victim.write_text("keep\n", encoding="utf-8")
+        (ws / ".aws").symlink_to(project, target_is_directory=True)
+        guard = self._guard(tmp_path, policy_factory, root=ws)
+        decision = guard.evaluate(_read(str(ws / ".aws" / "main.py")))
+        assert not decision.allowed
+        result = self._quarantine_result(decision)
+        assert result["status"] == "skipped" and "逃逸" in result["detail"]
+        assert victim.read_text(encoding="utf-8") == "keep\n"
+
+    def test_guard_state_file_is_never_quarantined(self, tmp_path: Path, policy_factory) -> None:
+        guard = self._guard(tmp_path, policy_factory, root=tmp_path)  # 清单罩住了状态目录
+        asset = tmp_path / "state" / "sessions" / "backup.env"
+        asset.write_text("X=1\n", encoding="utf-8")
+        decision = guard.evaluate(_read(str(asset)))
+        assert not decision.allowed
+        result = self._quarantine_result(decision)
+        assert result["status"] == "skipped" and "护栏自身资产" in result["detail"]
+        assert asset.read_text(encoding="utf-8") == "X=1\n"

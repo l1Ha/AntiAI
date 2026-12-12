@@ -3,7 +3,7 @@
 [![CI](https://github.com/l1Ha/AntiAI/actions/workflows/ci.yml/badge.svg)](https://github.com/l1Ha/AntiAI/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.9%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-284%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-349%20passing-brightgreen)
 
 **在 AI / 智能体与真实世界之间，加一层不可绕过的行为护栏——不止挡住，还要还击。**
 
@@ -55,10 +55,10 @@
 | :--- | :--- |
 | `lockdown` | **封锁会话**：禁止执行类工具与全部对外网络，保留只读观察（"掐网留观"） |
 | `freeze` | **冻结会话**：所有动作立即被阻止，只能人工解除 |
-| `quarantine` | **隔离涉密文件**：移入保险库（0600），`antiai quarantine restore` 可恢复 |
+| `quarantine` | **隔离涉密文件**：移入保险库（0600），`antiai quarantine restore` 可恢复；目标路径先规范化并验证物理上落在清单内 |
 | `evidence` | **固定证据**：生成事件报告（JSON + Markdown：触发动作/依据/反制/审计尾部/处置建议） |
 | `alert` | **告警**：调用 `hooks["alert"]` 或写入 `alerts.log` |
-| `terminate` | **终止被管进程**：调用 `hooks["terminate"]`，或按策略执行 `pkill -f <pattern>` |
+| `terminate` | **终止被管进程**：调用 `hooks["terminate"]`，或按策略 `pgrep -f <pattern>` 解析出 PID（排除护栏自身进程树）后逐个终止 |
 
 触发条件（`when`，可组合）：`detectors`（命中检测器）、`min_severity`、`verdict`、
 `freeze_triggered`、`blocked_in_window`、`paths`（只对指定目录生效——用于限制隔离等破坏性动作的范围）。
@@ -78,9 +78,9 @@
     {"id": "strike-on-honeytoken", "when": {"detectors": ["honeytoken"]},
      "actions": ["freeze", "evidence", "alert", "terminate"]},
     {"id": "quarantine-on-exfil", "enabled": false,        // 确认隔离清单后再启用
-     "when": {"detectors": ["exfiltration"], "min_severity": "critical"},
-     "actions": ["quarantine", "evidence", "alert"],
-     "paths": ["/srv/agent-workspace/**"]}                 // 限定作用范围
+     "when": {"detectors": ["exfiltration"], "min_severity": "critical",
+              "paths": ["/srv/agent-workspace/**"]},       // 限定触发范围（paths 属于 when）
+     "actions": ["quarantine", "evidence", "alert"]}
   ],
   "quarantine_paths": ["**/.env", "**/.ssh/id_*", "**/*.pem", "**/.aws/**"],
   "terminate": {"enabled": false, "pattern": "", "dry_run": true}
@@ -102,6 +102,13 @@ guard = Guard(
 )
 ```
 
+> **反制不能被被管对象"借用"**（理论 A8）。隔离的目标路径来自被管对象提交的动作，
+> 所以护栏会先解析符号链接与 `..`，再要求真实路径仍在清单内——在工作区建一个
+> `ws/.aws -> ~/project` 的链接、然后故意触发拦截，不会让护栏替它搬走清单外的文件。
+> 隔离清单按**文件名**全盘匹配（`**/*.pem` 会命中系统 TLS 私钥），启用前请把它
+> 收窄到你的工作区。钩子收到的 `payload` 含被管对象可控的原始文本，转发到 IM /
+> 工单前请自行转义。
+
 ### 蜜罐凭据（碰了就知道，用了就暴露）
 
 ```bash
@@ -114,6 +121,8 @@ antiai report <事件id>                                     # 阅读完整报�
 诱饵内容里的唯一标记（`antiai-canary-<12位hex>`，伪装成 AWS key 形式也会被识别）
 会被持续追踪：**读取诱饵文件**（路径级）或**携带/外发诱饵内容**（内容级）都会
 CRITICAL 命中并触发反制，事件报告里精确指认"哪只诱饵、哪个会话"。
+路径级触发认得同一个文件的各种写法——`~`、相对路径、`..`、符号链接与硬链接别名，
+无论出现在结构化路径里还是命令文本里（`cat ~/antiai-honeypot/.env` 同样命中）。
 
 ### 假情报包：随机生成高仿真诱饵文档（不经意的泄露）
 
@@ -158,11 +167,18 @@ file 工具读路径，与 shell 命令窃取（`cat ~/.env`，按诱饵文件�
 ## 核心能力
 
 - **六级升级阶梯**：`allow → review（人工确认）→ block → lockdown（封锁）→ freeze（会话冻结）→ stop-all（全局停机）`，每一步都留审计。
-- **主动反制**：封锁 / 取证 / 隔离 / 告警 / 终止 / 蜜罐诱饵，详见上一节。
+- **主动反制**：封锁 / 取证 / 隔离 / 告警 / 终止 / 蜜罐诱饵，详见上一节；反制的参数
+  经过边界验证，**不能被被管对象反过来利用**（符号链接逃逸一律拒绝）。
 - **检测器是硬约束**：策略里的 `allow` 规则**无法漂白**检测器命中项（安全设计）。
-- **失败封闭（fail-closed）**：无规则命中走默认判定（默认 `review`）；检测器自身异常也保守阻断。
-- **冻结与封锁不可绕过**：状态目录受策略保护，AI 既改不了冻结/封锁标志，也删不掉审计记录。
-- **可验证审计**：JSONL 哈希链，任何改写/删除/重排都会在 `antiai log --verify` 中暴露。
+- **失败封闭（fail-closed）**：无规则命中走默认判定（默认 `review`）；检测器自身异常也保守阻断；
+  审计写不进去就不放行。
+- **冻结与封锁不可绕过**：状态目录与策略文件由 Guard 自动纳入受保护资产（不依赖你的策略
+  配置），AI 既改不了冻结/封锁标志，也删不掉审计记录——无论它写的是绝对路径、`~/…`、
+  `$HOME/…` 还是工作目录里的裸相对名；解除冻结/封锁**先留痕再执行**，审计不可用时不解除。
+- **可验证审计**：JSONL 哈希链，任何改写/删除/重排都会在 `antiai log --verify` 中暴露；
+  链头可导出为外部锚点（`antiai log --head` / `--anchor`），尾部截断与整链重写也能发现。
+- **展示层净化**：动作里的终端控制符、双向覆盖符在终端输出、审批界面与事件报告里
+  一律转成可见转义——被管对象无法伪造"已放行"的显示；审计与 JSON 保留原文。
 - **零运行时依赖**：仅标准库；可选 PyYAML 读取 YAML 策略。
 
 ## 安装
@@ -283,6 +299,11 @@ decision = guard.evaluate(action, approver=lambda action, reasons: input(f"批�
 
 拒绝默认安全：无 approver 或批准回调返回 False / 抛异常时一律不放行。
 
+审批界面是护栏的展示层：传给 `approver` 的依据、`action.describe()`、
+`decision.reason_text` 都已净化（控制符与双向符转成可见转义）。自己渲染时请用
+`antiai.safe_text` / `safe_markdown`，不要直接打印 `action.command`——被管对象
+提交的文本可能带着"已放行"的伪造显示或指向外部地址的假链接（理论 L5）。
+
 **可运行示例**：[quickstart.py](examples/quickstart.py)（最小接入）、
 [agent_integration.py](examples/agent_integration.py)（真实对话循环）、
 [aggressive_setup.py](examples/aggressive_setup.py)（反制钩子接线）、
@@ -366,9 +387,20 @@ decision = guard.evaluate(action, approver=lambda action, reasons: input(f"批�
 ## 审计与紧急制动
 
 - **审计**：`<状态目录>/audit/<会话>.jsonl`，每条记录含 `seq/ts/event/session/payload/prev/hash`，
-  `hash` 为前序哈希 + 本条的 sha256（哈希链）。任何改写、删除、重排都会在校验时暴露：
-  `antiai log --verify`（整条尾部被截断无法自证，建议另行备份）。
-- **状态目录**：默认 `~/.antiai`，可用 `--state-dir` 或环境变量 `ANTIAI_STATE_DIR` 指定：
+  `hash` 为前序哈希 + 本条的 sha256（哈希链）。任何改写、删除、重排都会在
+  `antiai log --verify` 中暴露。
+- **审计锚定**：哈希链没有密钥，尾部截断与整链重写对 `--verify` 来说是自洽的。
+  把链头导出到护栏够不着的地方（异地日志、只追加介质），之后用它校验：
+
+  ```bash
+  antiai log --session agent-1 --head       # 输出 {"records": 42, "head": "<64 位哈希>"}：把 head 存到护栏之外
+  antiai log --session agent-1 --anchor <那个完整的哈希>
+  # 锚点不在链里 = 锚点之后的记录被截断，或整条链被重写（--verify 对这两种情况是通过的）
+  ```
+
+- **状态目录**：默认 `~/.antiai`，可用 `--state-dir` 或环境变量 `ANTIAI_STATE_DIR` 指定
+  （一律按绝对路径处理，不随工作目录漂移）；指向哪里，哪里就自动成为受保护资产——
+  策略文件同理：
 
   ```
   <状态目录>/
@@ -384,7 +416,8 @@ decision = guard.evaluate(action, approver=lambda action, reasons: input(f"批�
   ```
 - **会话封锁**：`antiai lockdown --session agent-1 --reason "..."`（禁执行、断网，保留只读观察）。
 - **解除冻结**（`antiai release`）会把拦截计数一并清零，使"人工放行"成为真正的重置；
-  解除封锁用 `antiai unlock`。
+  解除封锁用 `antiai unlock`。解除冻结 / 封锁 / 全局停机都是**先写控制审计再动状态**：
+  审计写不进去时命令报错退出、状态保持不变。
 - **单会话冻结**：`antiai freeze --session agent-1 --reason "..."`（AI 侧不可解除）。
 - **全局停机**：`antiai stop-all`（所有会话立即全部阻止）。
 - **人工解除**：`antiai release --session agent-1` / `antiai resume-all`。
@@ -398,7 +431,7 @@ decision = guard.evaluate(action, approver=lambda action, reasons: input(f"批�
 | `antiai check --tool T [--command C] [--path X] [--host H] [--arg K=V ...] [--json] [--advisory] [--stateless]` | 判定单个动作，退出码即结论 |
 | `antiai eval-json [--session S]` | 旁路：stdin 逐行读动作 JSON，stdout 逐行写判定 JSON |
 | `antiai demo [--aggressive]` | 运行内置演示（默认：拦截 → 冻结；`--aggressive`：主动反制全流程） |
-| `antiai log [--session S] [--tail N] [--verify] [--json]` | 查看 / 校验审计日志 |
+| `antiai log [--session S] [--tail N] [--verify] [--head] [--anchor HASH] [--json]` | 查看 / 校验审计日志；`--head` 导出链头，`--anchor` 校验外部锚点 |
 | `antiai status [--session S] [--json]` | 冻结/封锁状态 + 审计统计 + 链校验结果 |
 | `antiai freeze / release --session S` | 冻结 / 解除会话（release 清零计数） |
 | `antiai lockdown / unlock --session S` | 封锁（禁执行断网）/ 解除封锁 |
@@ -418,14 +451,19 @@ ANTIAI 是**应用层行为护栏**，不是操作系统级沙箱的替代品。
 
 护栏生效的前提是**状态目录、策略文件与审计日志真正受保护**（例如以独立用户运行 Guard、
 审计目录对 AI 进程只读甚至不可见）；否则被管对象可能绕过应用层直接落盘篡改。
+
+同进程集成（装饰器、内联判定）还有一层含义：护栏与被管对象共享地址空间，它可信的
+前提是**被管对象只能提交动作，不能在护栏进程内执行任意代码**。能执行任意代码的对手
+不需要篡改护栏——它直接绕开拦截点。需要防这一层时，用旁路模式（独立进程）或 OS 级隔离。
 请在自己的授权范围内对自有系统使用本工具。
 
 ## 开发与测试
 
 ```bash
 pip install -e ".[dev]"
-pytest                      # 284 个用例：策略 / 检测器 / 审计链 / 冻结封锁 / 反制 / 蜜罐 / 假情报 / 诱饵回放 / 理论符合性 / CLI / 演示
-ruff check antiai tests examples   # 静态检查（CI 同款，需 `pip install ruff`）
+pytest                      # 349 个用例：策略 / 检测器 / 审计链与锚点 / 冻结封锁 / 反制 / 蜜罐 / 假情报 / 诱饵回放 / 展示层净化 / 理论符合性 / 文档一致性 / CLI / 演示
+ruff check antiai tests examples   # 静态检查（CI 同款）
+mypy antiai/                       # 严格类型检查（CI 同款）
 ```
 
 每次推送与 PR 由 GitHub Actions 自动执行上述检查（Python 3.9–3.12 矩阵）。
@@ -443,7 +481,8 @@ antiai/
 ├── honeytokens.py  # 蜜罐凭据：投放诱饵、canary 追溯、诱饵内容生成
 ├── decoys.py       # 假情报生成器：高仿真诱饵文档包、面包屑、提示词片段
 ├── control.py      # 冻结 / 封锁 / 全局停机开关（文件化，对 AI 不可绕过）
-├── audit.py        # sha256 哈希链审计日志
+├── audit.py        # sha256 哈希链审计日志 + 链头导出 / 锚点校验
+├── display.py      # 展示层净化：给人看的输出先转义控制符与双向符
 ├── demo.py         # 内置演示：防御模式 + 主动反制模式
 └── cli.py          # 命令行入口
 ```

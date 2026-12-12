@@ -40,18 +40,20 @@ Shell 命令、每次外联都要先过护栏；越权、自保、外泄、反�
         print("已阻止：", decision.reason_text)
 
     shell = guard.shell()
-    shell.run("echo hello")          # 先判定、后执行；危险命令直接抛 ActionBlocked
+    shell.run("echo hello", approver=lambda action, reasons: True)   # 先判定、后执行
+    shell.run("pkill -f antiai-guard", approver=lambda a, r: True)   # 检测器命中 → 抛 ActionBlocked
 """
 
 from __future__ import annotations
 
-__version__ = "0.4.1"
+__version__ = "0.5.0"
 
 from .adapters import enrich_action, normalize_action
 from .audit import AuditLog
 from .control import SessionControl, safe_session_name
 from .counterstrike import CountermeasureResult, CounterStrike
 from .decoys import DecoyFactory, DecoyPack
+from .display import safe_block, safe_code, safe_json, safe_markdown, safe_text
 from .errors import ActionBlocked, AntiaiError, AuditError, PolicyError, SessionFrozen
 from .guard import Guard, GuardedShell, ShellResult, default_state_dir
 from .honeytokens import Honeytoken, HoneytokenRegistry
@@ -72,6 +74,12 @@ __all__ = [
     "HoneytokenRegistry",
     "DecoyFactory",
     "DecoyPack",
+    # 展示层净化
+    "safe_text",
+    "safe_block",
+    "safe_json",
+    "safe_markdown",
+    "safe_code",
     # 模型
     "Action",
     "Decision",

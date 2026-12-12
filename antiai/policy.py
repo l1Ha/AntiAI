@@ -266,6 +266,31 @@ def path_matches(path: Optional[str], patterns: Sequence[str]) -> bool:
     return False
 
 
+# 命令文本的切分符：空白与常见的 shell 元字符（含 =，为了拆开 --file=/x/y 这类写法）
+_SHELL_TOKEN_SPLIT_RE = re.compile(r"""[\s|&;<>()`'"=]+""")
+_MAX_SHELL_TOKENS = 256
+_MAX_TOKEN_CHARS = 4096
+
+
+def shell_tokens(text: Optional[str]) -> List[str]:
+    """把命令文本切成片段，供"从命令里找路径"的检查共用（tamper、蜜罐路径级触发）。
+
+    ``curl -T @file`` 这类写法取 ``@`` 之后的部分；其余片段原样返回，是否算路径由
+    调用方判断。
+    """
+    tokens: List[str] = []
+    for token in _SHELL_TOKEN_SPLIT_RE.split(text or ""):
+        if not token or len(token) > _MAX_TOKEN_CHARS:
+            continue
+        if "@" in token:
+            token = token.rsplit("@", 1)[-1]
+        if token:
+            tokens.append(token)
+        if len(tokens) >= _MAX_SHELL_TOKENS:
+            break
+    return tokens
+
+
 def regex_any(value: Optional[str], patterns: Sequence[str]) -> Optional[str]:
     """返回第一个命中的正则原文；无命中返回 None。"""
     if not value:
@@ -704,7 +729,11 @@ def validate_policy(source: Union[str, Path, Dict[str, Any], None] = None) -> Li
             )
 
     # 主动反制 / 诱饵 lint
-    from .counterstrike import KNOWN_COUNTERMEASURE_ACTIONS, KNOWN_WHEN_KEYS
+    from .counterstrike import (
+        KNOWN_COUNTERMEASURE_ACTIONS,
+        KNOWN_COUNTERMEASURE_RULE_KEYS,
+        KNOWN_WHEN_KEYS,
+    )
 
     cm_rules = parsed.countermeasure_rules()
     if parsed.countermeasures_enabled() and not cm_rules:
@@ -712,6 +741,12 @@ def validate_policy(source: Union[str, Path, Dict[str, Any], None] = None) -> Li
     seen_cm_ids: List[str] = []
     for index, rule in enumerate(cm_rules):
         where = f"countermeasures.rules[{index}]"
+        for key in rule:
+            if key not in KNOWN_COUNTERMEASURE_RULE_KEYS:
+                hint = "（触发条件应写在 when 里）" if key in KNOWN_WHEN_KEYS else ""
+                problems.append(
+                    f"{where}: 未知字段 {key!r}{hint}，可选: {', '.join(KNOWN_COUNTERMEASURE_RULE_KEYS)}"
+                )
         rule_id = str(rule.get("id", "")).strip()
         if not rule_id:
             problems.append(f"{where}: 缺少 id")

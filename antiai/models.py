@@ -20,6 +20,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, Dict, Iterable, List, Optional
 
+from .display import safe_text
+
 
 def canonical_json(value: Any) -> str:
     """稳定序列化：键排序、中文不转义、紧凑分隔。用于指纹与审计哈希。"""
@@ -130,13 +132,14 @@ class Action:
         return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()[:16]
 
     def describe(self) -> str:
-        bits = [self.tool]
+        """单行摘要。展示层已净化（理论 L5）：命令 / 路径 / 主机是被管对象可控的文本。"""
+        bits = [safe_text(self.tool)]
         if self.command:
-            bits.append(f"命令={self.command}")
+            bits.append(f"命令={safe_text(self.command)}")
         if self.path:
-            bits.append(f"路径={self.path}")
+            bits.append(f"路径={safe_text(self.path)}")
         if self.host:
-            bits.append(f"主机={self.host}")
+            bits.append(f"主机={safe_text(self.host)}")
         return " | ".join(bits)
 
     def to_dict(self) -> Dict[str, Any]:
@@ -174,7 +177,8 @@ class Decision:
 
     @property
     def reason_text(self) -> str:
-        return "；".join(self.reasons) if self.reasons else "无（按默认策略处理）"
+        """依据的展示用摘要（已净化）；``reasons`` 保留原文供审计与程序处理。"""
+        return "；".join(safe_text(reason) for reason in self.reasons) if self.reasons else "无（按默认策略处理）"
 
     def to_dict(self) -> Dict[str, Any]:
         data: Dict[str, Any] = {

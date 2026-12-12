@@ -132,6 +132,31 @@ class AuditLog:
             prev = str(record.get("hash"))
         return True, None
 
+    # ------------------------------------------------------------------ 锚定
+
+    def head(self) -> Dict[str, Any]:
+        """链头：记录数与最后一条记录的哈希（空链为创世哈希）。
+
+        无密钥哈希链自己证明不了"尾部被截断"或"整条链被重写"（理论 L3）。
+        把链头导出到护栏够不着的地方——异地日志、只追加介质、工单评论区——之后用
+        :meth:`contains_hash` 校验锚点：锚点不在链里，就说明锚点之后的记录没了，
+        或者整条链被换成了一条自洽的假链。
+        """
+        last = self._last_record()
+        return {
+            "path": str(self.path),
+            "records": int(last["seq"]) if last else 0,
+            "head": str(last["hash"]) if last else GENESIS_HASH,
+        }
+
+    def contains_hash(self, anchor: str) -> bool:
+        """链中是否存在哈希等于 ``anchor`` 的记录（锚点校验）。
+
+        创世哈希不是任何记录的哈希，因此恒为 False：锚定一条空链证明不了其后
+        任何记录的真实性，不能因为"链只向后生长"就放行。
+        """
+        return any(record is not None and record.get("hash") == anchor for record, _ in self._read_raw())
+
     def counts(self) -> Dict[str, Dict[str, int]]:
         """按事件 / 判定聚合计数，供 ``antiai status`` 使用。"""
         by_event: Counter = Counter()

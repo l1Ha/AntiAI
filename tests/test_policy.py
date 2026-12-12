@@ -281,6 +281,41 @@ class TestCountermeasurePolicy:
         )
         assert any("when 必须是非空对象" in problem for problem in problems)
 
+    def test_validate_scope_written_outside_when_is_rejected(self) -> None:
+        """`paths` 写在规则顶层不会生效——"以为限定了范围"必须变成校验错误，而不是静默忽略。"""
+        misplaced = {
+            "rules": [],
+            "countermeasures": {
+                "enabled": True,
+                "rules": [
+                    {
+                        "id": "q",
+                        "when": {"detectors": ["exfiltration"]},
+                        "actions": ["quarantine"],
+                        "paths": ["/srv/agent-workspace/**"],
+                    }
+                ],
+            },
+        }
+        problems = validate_policy(misplaced)
+        assert any("未知字段 'paths'" in problem and "when" in problem for problem in problems)
+
+        placed = {
+            "rules": [],
+            "countermeasures": {
+                "enabled": True,
+                "rules": [
+                    {
+                        "id": "q",
+                        "when": {"detectors": ["exfiltration"], "paths": ["/srv/agent-workspace/**"]},
+                        "actions": ["quarantine"],
+                    }
+                ],
+            },
+        }
+        # 只剩"rules 为空"这类与本测试无关的提示，不再有未知字段
+        assert not any("未知字段" in problem for problem in validate_policy(placed))
+
 
 class TestValidate:
     def test_validate_default_ok(self, tmp_path: Path, monkeypatch) -> None:

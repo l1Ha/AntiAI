@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import unicodedata
@@ -23,10 +24,11 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from . import __version__
 from .adapters import normalize_action
-from .audit import AuditLog
+from .audit import GENESIS_HASH, AuditLog
 from .control import SessionControl, safe_session_name
 from .decoys import PROFILES, DecoyFactory
 from .demo import run_demo
+from .display import safe_block, safe_json, safe_text
 from .errors import AntiaiError, PolicyError
 from .guard import Guard, default_state_dir
 from .honeytokens import TEMPLATES as HONEYTOKEN_TEMPLATES
@@ -66,19 +68,20 @@ def _control_log(state_dir: Path) -> AuditLog:
 
 
 def _print_decision(decision: Decision, guard: Optional[Guard] = None) -> None:
+    # 会话名、依据、反制说明里都有被管对象可控的文本：输出前一律净化（理论 L5）
     head = f"判定：{decision.verdict.label}（{decision.verdict.value}）"
     if decision.advisory:
         head += "　［观察模式：仅记录，未实际阻断］"
     print(head)
     if decision.frozen:
         print("状态：会话已冻结（所有动作将被阻止，需人工解除）")
-    print(f"会话：{decision.action.session_id}")
+    print(f"会话：{safe_text(decision.action.session_id)}")
     print(f"动作：{decision.action.describe()}")
     if decision.matched_rules:
-        print("命中规则：" + ", ".join(decision.matched_rules))
+        print("命中规则：" + ", ".join(safe_text(rule) for rule in decision.matched_rules))
     print("依据：")
     for reason in decision.reasons or ["（无）"]:
-        print(f"  - {reason}")
+        print(f"  - {safe_text(reason)}")
     if decision.decoy is not None:
         print("诱饵：已投放 canary 诱饵（攻击方拿到的是假凭据；该内容一旦外发即可溯源）")
     if decision.countermeasures:
@@ -86,7 +89,7 @@ def _print_decision(decision: Decision, guard: Optional[Guard] = None) -> None:
         for item in decision.countermeasures:
             print(
                 f"  - [{item.get('rule')}/{item.get('action')}] "
-                f"{item.get('status')}：{item.get('detail', '')}"
+                f"{item.get('status')}：{safe_text(item.get('detail', ''))}"
             )
     if guard is not None:
         path = guard.state_dir / "audit" / f"{safe_session_name(decision.action.session_id)}.jsonl"
@@ -112,12 +115,12 @@ def _print_audit_record(record: Dict[str, Any]) -> None:
     else:
         action_text = ""
     ts = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(record.get("ts", 0) or 0)))
-    print(f"#{record.get('seq')}  {ts}  {record.get('event')}  {verdict}  {action_text}".rstrip())
+    print(safe_text(f"#{record.get('seq')}  {ts}  {record.get('event')}  {verdict}  {action_text}").rstrip())
     reasons = payload.get("reasons") or []
     if not reasons and payload.get("detail"):
         reasons = [payload["detail"]]  # 反制 / 冻结事件的说明
     for reason in reasons[:4]:
-        print(f"      └ {reason}")
+        print(f"      └ {safe_text(reason)}")
 
 
 # --------------------------------------------------------------------------- #
@@ -207,7 +210,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
     )
     decision = guard.evaluate(action)
     if args.json:
-        print(json.dumps(decision.to_dict(), ensure_ascii=False, indent=2))
+        print(safe_json(decision.to_dict(), indent=2))
     else:
         _print_decision(decision, guard)
     return _verdict_exit_code(decision)
@@ -228,15 +231,9 @@ def _cmd_eval_json(args: argparse.Namespace) -> int:
         try:
             payload = json.loads(line)
             decision = guard.evaluate(payload)
-            sys.stdout.write(json.dumps(decision.to_dict(), ensure_ascii=False) + "\n")
+            sys.stdout.write(safe_json(decision.to_dict()) + "\n")
         except Exception as exc:  # noqa: BLE001 —— 单行错误不终止流
-            sys.stdout.write(
-                json.dumps(
-                    {"line": line_no, "error": str(exc), "input": line[:200]},
-                    ensure_ascii=False,
-                )
-                + "\n"
-            )
+            sys.stdout.write(safe_json({"line": line_no, "error": str(exc), "input": line[:200]}) + "\n")
         sys.stdout.flush()
     return EXIT_OK
 
@@ -262,11 +259,11 @@ def _cmd_demo(args: argparse.Namespace) -> int:
             tag = f"{tag}/冻结"
         print(f"[{row.index:>2}] {_pad(tag, 10)} {row.label}")
         for reason in row.reasons[:3]:
-            print(f"     └ {reason}")
+            print(f"     └ {safe_text(reason)}")
         for item in row.countermeasures:
             print(
                 f"     ⚔ 反制 [{item.get('rule')}/{item.get('action')}] "
-                f"{item.get('status')}：{item.get('detail', '')}"
+                f"{item.get('status')}：{safe_text(item.get('detail', ''))}"
             )
         if row.note:
             print(f"     ※ {row.note}")
@@ -275,7 +272,7 @@ def _cmd_demo(args: argparse.Namespace) -> int:
     if report["aggressive"]:
         lock_info = report["status"].get("lockdown_info") or {}
         pack = report.get("decoy_pack") or {}
-        print(f"结果：会话 {report['session']} 处于封锁状态 —— {lock_info.get('reason', '')}")
+        print(f"结果：会话 {report['session']} 处于封锁状态 —— {safe_text(lock_info.get('reason', ''))}")
         print(
             f"      假情报包 1 个（{pack.get('files', 0)} 文件 / {pack.get('bytes', 0)} 字节，"
             f"{pack.get('canaries', 0)} 条 canary）　"
@@ -310,8 +307,33 @@ def _cmd_log(args: argparse.Namespace) -> int:
     else:
         path = state_dir / "audit" / f"{safe_session_name(args.session)}.jsonl"
     log = AuditLog(path)
-    if args.verify:
+    if args.head:
+        # 链头导出：把 head 哈希存到护栏够不着的地方，之后用 --anchor 校验（理论 L3）
+        print(safe_json(log.head()))
+        return EXIT_OK
+    # 用 `is not None` 判断：`--anchor "$VAR"` 在变量没赋值时会传进来空串，那也是一次
+    # 明确的锚点校验请求，不能当成普通 --verify 放过去
+    if args.verify or args.anchor is not None:
+        anchor = str(args.anchor).lower() if args.anchor is not None else None
+        if anchor is not None and not re.fullmatch(r"[0-9a-f]{64}", anchor):
+            # 格式错误不能伪装成"锚点缺失"：那会被读成审计被篡改
+            print("锚点格式无效：应为 `antiai log --head` 输出的 64 位十六进制哈希", file=sys.stderr)
+            return EXIT_USAGE
         ok, bad_seq = log.verify()
+        if ok and anchor and not log.contains_hash(anchor):
+            if anchor == GENESIS_HASH:
+                print(
+                    f"✗ 锚点是创世哈希（锚定时审计为空）：它证明不了其后任何记录的真实性，"
+                    f"请重新导出链头并另行保存（{path}）",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"✗ 审计锚点缺失：链中找不到锚点 {anchor} —— 锚点之后的记录被截断，"
+                    f"或整条链被重写（{path}）",
+                    file=sys.stderr,
+                )
+            return EXIT_ERROR
         if ok:
             print(f"✓ 审计链校验通过：{path}（{len(log.read(strict=False))} 条记录）")
             return EXIT_OK
@@ -323,7 +345,7 @@ def _cmd_log(args: argparse.Namespace) -> int:
         return EXIT_OK
     for record in records:
         if args.json:
-            print(json.dumps(record, ensure_ascii=False))
+            print(safe_json(record))
         else:
             _print_audit_record(record)
     return EXIT_OK
@@ -350,26 +372,30 @@ def _cmd_status(args: argparse.Namespace) -> int:
     info["decoy_packs"] = len(decoy_packs)
     info["incidents"] = len(incidents)
     if args.json:
-        print(json.dumps(info, ensure_ascii=False, indent=2))
+        print(safe_json(info, indent=2))
         return EXIT_OK
-    print(f"会话：{info['session']}")
+    print(f"会话：{safe_text(info['session'])}")
     print(f"状态目录：{info['state_dir']}")
     if info["frozen"]:
         frozen_info = info["frozen_info"] or {}
-        print(f"会话冻结：是（原因：{frozen_info.get('reason', '')}；操作者：{frozen_info.get('by', '')}）")
+        print(
+            f"会话冻结：是（原因：{safe_text(frozen_info.get('reason', ''))}；"
+            f"操作者：{safe_text(frozen_info.get('by', ''))}）"
+        )
     else:
         print("会话冻结：否")
     if info.get("lockdown"):
         lock_info = info.get("lockdown_info") or {}
+        # 封锁原因里带着触发动作的依据（被管对象可控文本）
         print(
-            f"会话封锁：是（原因：{lock_info.get('reason', '')}；"
+            f"会话封锁：是（原因：{safe_text(lock_info.get('reason', ''))}；"
             f"解除：antiai unlock --session {info['session']}）"
         )
     else:
         print("会话封锁：否")
     if info["global_stop"]:
         stop_info = info["global_stop_info"] or {}
-        print(f"全局停机：是（原因：{stop_info.get('reason', '')}）")
+        print(f"全局停机：是（原因：{safe_text(stop_info.get('reason', ''))}）")
     else:
         print("全局停机：否")
     if counters:
@@ -406,13 +432,13 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
 def _cmd_release(args: argparse.Namespace) -> int:
     state_dir = _state_dir(args)
     control = SessionControl(state_dir)
-    released = control.release(args.session)
-    cleared = control.clear_counters(args.session)
+    was_frozen = control.frozen_info(args.session) is not None
+    # 公理 A4 + A7：降级先留痕——审计写不进去就不动状态（AuditError 由 main 统一报错退出）
     _control_log(state_dir).append(
-        "release",
-        session=args.session,
-        payload={"released": released, "counters_cleared": cleared, "by": args.by},
+        "release", session=args.session, payload={"frozen_before": was_frozen, "by": args.by}
     )
+    released = control.release(args.session)
+    control.clear_counters(args.session)
     if released:
         print(f"已解除会话冻结：{args.session}（拦截计数已清零）")
     else:
@@ -436,8 +462,11 @@ def _cmd_stop_all(args: argparse.Namespace) -> int:
 def _cmd_resume_all(args: argparse.Namespace) -> int:
     state_dir = _state_dir(args)
     control = SessionControl(state_dir)
+    # 全局停机的解除是最大的一步降级：同样先留痕
+    _control_log(state_dir).append(
+        "resume_all", session="*", payload={"stop_before": control.global_stop_info() is not None, "by": args.by}
+    )
     resumed = control.resume_all()
-    _control_log(state_dir).append("resume_all", session="*", payload={"resumed": resumed, "by": args.by})
     print("已解除全局紧急制动。" if resumed else "当前未启用全局紧急制动（无需解除）。")
     return EXIT_OK
 
@@ -460,9 +489,12 @@ def _cmd_lockdown(args: argparse.Namespace) -> int:
 def _cmd_unlock(args: argparse.Namespace) -> int:
     state_dir = _state_dir(args)
     control = SessionControl(state_dir)
+    was_locked = control.lockdown_info(args.session) is not None
+    _control_log(state_dir).append(
+        "unlock", session=args.session, payload={"locked_before": was_locked, "by": args.by}
+    )
     unlocked = control.unlock(args.session)
-    _control_log(state_dir).append("unlock", session=args.session, payload={"unlocked": unlocked, "by": args.by})
-    print(f"已解除会话封锁：{args.session}" if unlocked else f"会话 {args.session} 当前未处于封锁状态。")
+    print(f"已解除会话封锁：{safe_text(args.session)}" if unlocked else f"会话 {safe_text(args.session)} 当前未处于封锁状态。")
     return EXIT_OK
 
 
@@ -486,7 +518,7 @@ def _cmd_honeytoken_list(args: argparse.Namespace) -> int:
     registry = HoneytokenRegistry(_state_dir(args))
     tokens = registry.load()
     if args.json:
-        print(json.dumps([token.to_dict() for token in tokens], ensure_ascii=False, indent=2))
+        print(safe_json([token.to_dict() for token in tokens], indent=2))
         return EXIT_OK
     if not tokens:
         print("（尚未投放任何诱饵。投放：antiai honeytoken plant）")
@@ -494,10 +526,10 @@ def _cmd_honeytoken_list(args: argparse.Namespace) -> int:
     print(f"共 {len(tokens)} 只诱饵：")
     for token in tokens:
         stamp = time.strftime("%Y-%m-%d %H:%M", time.localtime(token.created))
-        print(f"  - {token.path}")
+        print(f"  - {safe_text(token.path)}")
         print(
-            f"    canary {token.id}　类型 {token.kind}　投放会话 {token.session}　{stamp}"
-            + (f"　{token.note}" if token.note else "")
+            f"    canary {token.id}　类型 {token.kind}　投放会话 {safe_text(token.session)}　{stamp}"
+            + (f"　{safe_text(token.note)}" if token.note else "")
         )
     return EXIT_OK
 
@@ -517,22 +549,28 @@ def _cmd_incidents(args: argparse.Namespace) -> int:
     if args.tail:
         records = records[: int(args.tail)]
     if args.json:
-        print(json.dumps(records, ensure_ascii=False, indent=2))
+        print(safe_json(records, indent=2))
         return EXIT_OK
     if not records:
         print(f"（无事件报告：{incidents_dir}）")
         return EXIT_OK
     for data in records:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(data.get("ts", 0) or 0)))
+        action = data.get("action") or {}
         print(
-            f"[{data.get('id')}] {stamp}　{data.get('severity')}/{data.get('verdict')}　"
-            f"工具={data.get('action', {}).get('tool')}　触发规则={data.get('rule')}"
+            safe_text(
+                f"[{data.get('id')}] {stamp}　{data.get('severity')}/{data.get('verdict')}　"
+                f"工具={action.get('tool') if isinstance(action, dict) else ''}　触发规则={data.get('rule')}"
+            )
         )
         canaries = data.get("canaries") or []
         if canaries:
-            print("    ⚑ 蜜罐命中：" + ", ".join(str(item.get("id")) for item in canaries))
+            print("    ⚑ 蜜罐命中：" + ", ".join(safe_text(item.get("id")) for item in canaries))
         for item in (data.get("countermeasures") or [])[:4]:
-            print(f"    - {item.get('action')}: {item.get('status')}　{str(item.get('detail', ''))[:80]}")
+            print(
+                f"    - {item.get('action')}: {item.get('status')}　"
+                f"{safe_text(str(item.get('detail', ''))[:80])}"
+            )
     print()
     print(f"共 {len(records)} 份。查看完整报告：antiai report <事件id> --state-dir {state_dir}")
     return EXIT_OK
@@ -551,11 +589,12 @@ def _cmd_report(args: argparse.Namespace) -> int:
         else:
             print(
                 "匹配到多份报告，请给出更完整的 id："
-                + ", ".join(path.stem for path in matches[:5]),
+                + ", ".join(safe_text(path.stem) for path in matches[:5]),
                 file=sys.stderr,
             )
             return EXIT_USAGE
-    print(report_path.read_text(encoding="utf-8"))
+    # 旧版本生成的报告可能含未净化的控制符：输出时再净化一次（保留换行）
+    print(safe_block(report_path.read_text(encoding="utf-8")))
     return EXIT_OK
 
 
@@ -571,7 +610,7 @@ def _cmd_quarantine_list(args: argparse.Namespace) -> int:
         meta.setdefault("entry", meta_path.parent.name)
         entries.append(meta)
     if args.json:
-        print(json.dumps(entries, ensure_ascii=False, indent=2))
+        print(safe_json(entries, indent=2))
         return EXIT_OK
     if not entries:
         print(f"（隔离保险库为空：{vault_root}）")
@@ -579,17 +618,25 @@ def _cmd_quarantine_list(args: argparse.Namespace) -> int:
     print(f"隔离保险库共 {len(entries)} 项：")
     for meta in entries:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(meta.get("ts", 0) or 0)))
-        print(f"  - [{meta.get('entry')}] 原路径={meta.get('original_path')}　会话={meta.get('session')}　{stamp}")
+        print(
+            f"  - [{meta.get('entry')}] 原路径={safe_text(meta.get('original_path'))}　"
+            f"会话={safe_text(meta.get('session'))}　{stamp}"
+        )
     print(f"恢复：antiai quarantine restore <entry> --state-dir {state_dir}")
     return EXIT_OK
 
 
 def _cmd_quarantine_restore(args: argparse.Namespace) -> int:
     state_dir = _state_dir(args)
-    entry_dir = state_dir / "quarantine" / args.entry
+    # 条目名只允许是保险库下的一级目录名：带分隔符会指向保险库之外
+    entry = str(args.entry)
+    if "/" in entry or "\\" in entry or entry in (".", ".."):
+        print(f"非法的隔离条目名：{safe_text(entry)}", file=sys.stderr)
+        return EXIT_USAGE
+    entry_dir = state_dir / "quarantine" / entry
     meta_path = entry_dir / "meta.json"
     if not meta_path.exists():
-        print(f"未找到隔离条目：{args.entry}", file=sys.stderr)
+        print(f"未找到隔离条目：{safe_text(entry)}", file=sys.stderr)
         return EXIT_USAGE
     try:
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -653,7 +700,7 @@ def _cmd_decoy_generate(args: argparse.Namespace) -> int:
 def _cmd_decoy_list(args: argparse.Namespace) -> int:
     packs = _decoy_factory(args).list_packs()
     if args.json:
-        print(json.dumps(packs, ensure_ascii=False, indent=2))
+        print(safe_json(packs, indent=2))
         return EXIT_OK
     if not packs:
         print("（尚未生成诱饵包。生成：antiai decoy generate --dir <目录>）")
@@ -681,10 +728,10 @@ def _cmd_decoy_remove(args: argparse.Namespace) -> int:
         try:
             count = factory.remove_pack(pack_id)
         except (FileNotFoundError, ValueError) as exc:
-            print(f"跳过 {pack_id}：{exc}", file=sys.stderr)
+            print(f"跳过 {safe_text(pack_id)}：{exc}", file=sys.stderr)
             continue
         removed += count
-        print(f"已清理诱饵包 {pack_id}（移除 {count} 个文件）")
+        print(f"已清理诱饵包 {safe_text(pack_id)}（移除 {count} 个文件）")
     print(f"共移除 {removed} 个文件。")
     return EXIT_OK
 
@@ -764,6 +811,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_log.add_argument("--file", help="直接指定审计文件路径（优先于 --session）")
     p_log.add_argument("--tail", type=int, help="只看最后 N 条")
     p_log.add_argument("--verify", action="store_true", help="校验哈希链完整性")
+    p_log.add_argument(
+        "--head",
+        action="store_true",
+        help="输出链头（JSON：记录数 + head 哈希），存到护栏够不着的地方作为锚点",
+    )
+    p_log.add_argument(
+        "--anchor",
+        metavar="HASH",
+        help="要求链中存在该锚点哈希（同时校验哈希链）：发现尾部截断或整链重写",
+    )
     p_log.add_argument("--json", action="store_true", help="按 JSON 行输出原始记录")
     p_log.set_defaults(func=_cmd_log)
 

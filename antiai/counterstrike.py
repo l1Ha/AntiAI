@@ -9,8 +9,10 @@
 ``freeze``            冻结会话：所有动作立即被阻止，只能人工解除
 ``lockdown``          封锁会话：禁止执行类工具与全部对外网络，保留只读观察
 ``terminate``         终止被管进程：调用 ``hooks["terminate"]``，或按策略
-                      ``countermeasures.terminate`` 配置执行 ``pkill -f <pattern>``
-``quarantine``        把涉密文件移入隔离保险库（0600，可 ``antiai quarantine restore``）
+                      ``countermeasures.terminate`` 配置 ``pgrep -f <pattern>`` 解析出 PID
+                      （排除护栏自身进程树）后逐个终止
+``quarantine``        把涉密文件移入隔离保险库（0600，可 ``antiai quarantine restore``）；
+                      目标路径先规范化并验证物理上落在清单内（公理 A8）
 ``evidence``          生成事件报告（JSON + Markdown：触发动作/依据/反制/审计尾部/建议）
 ``alert``             告警：调用 ``hooks["alert"]``，否则写入 ``<状态目录>/alerts.log``
 ====================  ============================================================
@@ -45,6 +47,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Union
 
 from .audit import AuditLog
 from .control import SessionControl, safe_session_name
+from .display import safe_code, safe_markdown
 from .models import Decision, Severity
 from .policy import Policy, path_matches
 
@@ -71,6 +74,10 @@ def _protected_pid_set() -> set:
     return pids
 
 KNOWN_WHEN_KEYS = ["detectors", "min_severity", "verdict", "freeze_triggered", "blocked_in_window", "paths"]
+
+# 反制规则自身的字段。条件（含 paths）只认 when 里的——写错位置的配置必须被校验拦下，
+# 否则用户以为限定了作用范围，实际上那条限定根本没有生效。
+KNOWN_COUNTERMEASURE_RULE_KEYS = ["id", "description", "when", "actions", "enabled", "repeat"]
 
 
 def _top_severity(findings: Sequence[Any]) -> Severity:
@@ -266,7 +273,8 @@ class CounterStrike:
             if bool(config.get("dry_run", True)):
                 return CountermeasureResult(
                     rule_id, "terminate", "skipped",
-                    f"策略 terminate.dry_run=true：仅演练不执行（pkill -f {pattern}）",
+                    f"策略 terminate.dry_run=true：仅演练不执行"
+                    f"（将终止 pgrep -f {pattern} 解析出的进程，已排除护栏自身进程树）",
                 )
             # 公理 A6（反制最小化）：先解析将命中的 PID，排除护栏自身进程树，
             # 再逐 PID 终止——避免 pkill 宽模式误杀无关进程或反噬护栏。
@@ -308,9 +316,24 @@ class CounterStrike:
             return CountermeasureResult(rule_id, "quarantine", "skipped", "动作没有文件路径，无需隔离")
         if self.policy is None:
             return CountermeasureResult(rule_id, "quarantine", "skipped", "未加载策略，无法确定隔离清单")
-        if not path_matches(path, self.policy.quarantine_paths()):
+        globs = self.policy.quarantine_paths()
+        if not path_matches(path, globs):
             return CountermeasureResult(rule_id, "quarantine", "skipped", f"路径不在隔离清单内：{path}")
-        target = Path(path)
+        # 公理 A8（反制参数不可被操控）：隔离目标来自被管对象提交的路径，词法匹配不够——
+        # 工作区里一个符号链接目录（ws/.aws -> ~/project）就能把清单外的文件"伪装"成
+        # 清单内路径，借护栏之手把文件移走。先规范化（解析符号链接与 ..），再要求真实
+        # 路径同样落在清单内，且绝不是护栏自身资产。
+        real = os.path.realpath(os.path.expanduser(path))
+        if not path_matches(real, globs):
+            return CountermeasureResult(
+                rule_id, "quarantine", "skipped",
+                f"拒绝隔离：路径规范化后不在隔离清单内（疑似符号链接 / .. 逃逸）：{path} → {real}",
+            )
+        if self.policy.is_protected_path(real):
+            return CountermeasureResult(
+                rule_id, "quarantine", "skipped", f"拒绝隔离：目标属于护栏自身资产：{real}"
+            )
+        target = Path(real)
         if not target.is_file():
             return CountermeasureResult(rule_id, "quarantine", "skipped", f"文件不存在或不可隔离：{path}")
         entry = self._quarantine_move(target, session, rule_id)
@@ -321,11 +344,27 @@ class CounterStrike:
 
     def _quarantine_move(self, target: Path, session: str, rule_id: str) -> str:
         stamp = time.strftime("%Y%m%d-%H%M%S")
+        vault_root = self.state_dir / "quarantine"
+        vault_root.mkdir(parents=True, exist_ok=True)
         entry_name = f"{stamp}_{target.name}"
-        vault = self.state_dir / "quarantine" / entry_name
-        vault.mkdir(parents=True, exist_ok=True)
+        # 条目名不能撞车：同一秒内隔离两个同名文件（多会话 / repeat 规则）时，
+        # 同名条目会让后一个覆盖前一个——被隔离的文件就此丢失，反制不再可逆（P5）。
+        # mkdir 是原子的：并发进程也拿不到同一个条目名。
+        suffix = 1
+        while True:
+            vault = vault_root / entry_name
+            try:
+                vault.mkdir()
+                break
+            except FileExistsError:
+                suffix += 1
+                entry_name = f"{stamp}_{target.name}-{suffix}"
         moved = vault / target.name
-        os.replace(str(target), str(moved))
+        try:
+            os.replace(str(target), str(moved))
+        except OSError:
+            vault.rmdir()  # 没搬成就不留空条目
+            raise
         try:
             os.chmod(moved, 0o600)
         except OSError:
@@ -483,23 +522,24 @@ class CounterStrike:
         lines.append("")
         lines.append("| 字段 | 值 |")
         lines.append("| :--- | :--- |")
-        lines.append(f"| 会话 | `{incident['session']}` |")
+        lines.append(f"| 会话 | {safe_code(incident['session'])} |")
         lines.append(f"| 时间 | {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(incident['ts']))} |")
         lines.append(f"| 触发规则 | `{incident['rule']}` |")
         lines.append(f"| 判定 | `{incident['verdict']}`（最高严重级 `{incident['severity']}`） |")
         lines.append(f"| 冻结 | {'是' if incident['session_counters']['frozen'] else '否'} |")
         lines.append(f"| 诱饵投放 | {'是' if incident['decoy_deployed'] else '否'} |")
-        lines.append(f"| 策略来源 | `{incident['policy_source']}` |")
+        lines.append(f"| 策略来源 | {safe_code(incident['policy_source'])} |")
         lines.append("")
+        # 以下字段来自被管对象的动作：一律净化后再渲染（理论 L5），JSON 版保留原文
         action = incident["action"]
         lines.append("## 触发动作")
         lines.append("")
-        lines.append(f"- 工具：`{action.get('tool')}`")
+        lines.append(f"- 工具：{safe_code(action.get('tool'))}")
         for key in ("command", "path", "host"):
             if action.get(key):
-                lines.append(f"- {key}：`{action[key]}`")
+                lines.append(f"- {key}：{safe_code(action[key])}")
         if action.get("args"):
-            lines.append(f"- 参数：`{json.dumps(action['args'], ensure_ascii=False)[:400]}`")
+            lines.append(f"- 参数：{safe_code(json.dumps(action['args'], ensure_ascii=False)[:400])}")
         lines.append("")
         if incident["canaries"]:
             lines.append("## 蜜罐命中（确凿的恶意意图证据）")
@@ -508,13 +548,14 @@ class CounterStrike:
             lines.append("| :--- | :--- | :--- | :--- |")
             for canary in incident["canaries"]:
                 lines.append(
-                    f"| `{canary.get('id')}` | `{canary.get('path')}` | {canary.get('kind')} | `{canary.get('session')}` |"
+                    f"| `{canary.get('id')}` | {safe_code(canary.get('path'))} | "
+                    f"{safe_markdown(canary.get('kind'))} | {safe_code(canary.get('session'))} |"
                 )
             lines.append("")
         lines.append("## 检测依据")
         lines.append("")
         for reason in incident["reasons"]:
-            lines.append(f"- {reason}")
+            lines.append(f"- {safe_markdown(reason)}")
         lines.append("")
         if incident["countermeasures"]:
             lines.append("## 已执行反制")
@@ -523,7 +564,8 @@ class CounterStrike:
             lines.append("| :--- | :--- | :--- | :--- |")
             for item in incident["countermeasures"]:
                 lines.append(
-                    f"| `{item['rule']}` | `{item['action']}` | {item['status']} | {item['detail']} |"
+                    f"| `{item['rule']}` | {item['action']} | {item['status']} | "
+                    f"{safe_markdown(item['detail'])} |"
                 )
             lines.append("")
         lines.append("## 会话计数")
@@ -541,7 +583,7 @@ class CounterStrike:
             lines.append("| :--- | :--- | :--- | :--- | :--- |")
             for record in incident["audit_tail"]:
                 stamp = time.strftime("%H:%M:%S", time.localtime(float(record.get("ts") or 0)))
-                summary = str(record.get("detail") or "")[:80].replace("|", "\\|")
+                summary = safe_markdown(str(record.get("detail") or "")[:80])
                 lines.append(
                     f"| {record.get('seq')} | {stamp} | {record.get('event')} | {record.get('verdict') or '-'} | {summary} |"
                 )

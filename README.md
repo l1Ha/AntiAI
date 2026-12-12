@@ -466,7 +466,8 @@ ruff check antiai tests examples   # 静态检查（CI 同款）
 mypy antiai/                       # 严格类型检查（CI 同款）
 ```
 
-每次推送与 PR 由 GitHub Actions 自动执行上述检查（Python 3.9–3.12 矩阵）。
+每次推送与 PR 由 GitHub Actions 自动执行上述检查（Python 3.9–3.12 矩阵；3.9 已停止维护，
+官方不再为最新的运行器镜像提供它，所以这一格固定在 `ubuntu-24.04` 上）。
 
 ## 项目结构
 

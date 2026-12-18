@@ -12,10 +12,10 @@ jobs:
     # 静态检查与类型检查独立成 job：mypy 新版不支持最老支持版本的 Python
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python 3.12
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -34,28 +34,20 @@ jobs:
           mypy antiai/
 
   test:
-    # Python 3.9 已停止维护，官方不再为最新的运行器镜像提供它（ubuntu-latest 现为 26.04，
-    # actions/python-versions 只有 3.9 的 22.04 / 24.04 构建）。3.9 这一格固定在 ubuntu-24.04，
-    # 其余版本跟随 ubuntu-latest。24.04 运行器退役时需要决定是否放弃 3.9 支持。
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - python-version: "3.9"
-            os: ubuntu-24.04
-          - python-version: "3.10"
-            os: ubuntu-latest
-          - python-version: "3.11"
-            os: ubuntu-latest
-          - python-version: "3.12"
-            os: ubuntu-latest
+        # 下限 = pyproject 的 requires-python；上限 = 官方清单为当前运行器镜像提供的最新稳定版。
+        # 已停止维护、官方不再为新镜像提供构建的版本要从这里移除，否则整格会在
+        # "Set up Python" 一步失败（3.9 就是这样，见 CHANGELOG 0.5.1）。
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
 

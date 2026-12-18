@@ -1,7 +1,7 @@
 # ANTIAI
 
 [![CI](https://github.com/l1Ha/AntiAI/actions/workflows/ci.yml/badge.svg)](https://github.com/l1Ha/AntiAI/actions/workflows/ci.yml)
-![Python](https://img.shields.io/badge/python-3.9%2B-blue)
+![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://img.shields.io/badge/tests-349%20passing-brightgreen)
 
@@ -195,7 +195,7 @@ antiai --version
 > 提示：找不到 `antiai` 命令时，脚本通常装在 `~/.local/bin`（确保其在 PATH 中），
 > 或直接使用 `python3 -m antiai`。
 
-要求 Python >= 3.9。
+要求 Python >= 3.10。仍在用 3.9 的环境请锁定 0.5.x：`pip install "antiai<0.6"`。
 
 ## 60 秒上手
 
@@ -466,8 +466,7 @@ ruff check antiai tests examples   # 静态检查（CI 同款）
 mypy antiai/                       # 严格类型检查（CI 同款）
 ```
 
-每次推送与 PR 由 GitHub Actions 自动执行上述检查（Python 3.9–3.12 矩阵；3.9 已停止维护，
-官方不再为最新的运行器镜像提供它，所以这一格固定在 `ubuntu-24.04` 上）。
+每次推送与 PR 由 GitHub Actions 自动执行上述检查（Python 3.10–3.15 矩阵）。
 
 ## 项目结构
 

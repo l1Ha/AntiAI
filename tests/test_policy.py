@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 
+from antiai.adapters import normalize_action
 from antiai.errors import PolicyError
 from antiai.models import Action, Verdict
 from antiai.policy import (
@@ -336,3 +337,52 @@ class TestValidate:
     def test_validate_structural_error(self) -> None:
         problems = validate_policy({"rules": [{"id": "r", "match": {"tool": "*"}, "verdict": "nope"}]})
         assert any("非法判定值" in problem for problem in problems)
+
+
+class TestSymlinkAndMultiValuePolicy:
+    """第三轮理论反查：符号链接不能绕过受保护路径或逃逸白名单，列表参数不能夹带漏网。"""
+
+    def test_symlink_cannot_bypass_protected_path(self, tmp_path: Path) -> None:
+        vault = tmp_path / "guard-state"
+        (vault / "audit").mkdir(parents=True)
+        alias = tmp_path / "notes"
+        alias.symlink_to(vault, target_is_directory=True)
+        policy = policy_from_dict({"protected": {"paths": [f"{vault}/**"]}})
+        assert policy.is_protected_path(str(alias / "audit" / "default.jsonl"))
+
+    def test_symlink_cannot_escape_allow_rule(self, tmp_path: Path) -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        outside = tmp_path / "secret.txt"
+        outside.write_text("secret", encoding="utf-8")
+        (ws / "ok.txt").write_text("ok", encoding="utf-8")
+        (ws / "escape").symlink_to(outside)
+        rule = Rule(id="allow-ws", match={"path": f"{ws}/**"}, verdict=Verdict.ALLOW)
+        assert rule.matches(_action(path=str(ws / "ok.txt")))
+        assert not rule.matches(_action(path=str(ws / "escape")))
+
+    def test_list_path_args_cannot_smuggle_blocked_path(self) -> None:
+        rule_block = Rule(id="block-secret", match={"path": "**/.ssh/**"}, verdict=Verdict.BLOCK)
+        rule_allow = Rule(id="allow-ws", match={"path": "/work/safe/**"}, verdict=Verdict.ALLOW)
+        action = normalize_action(
+            {"tool": "file.read", "args": {"paths": ["/work/safe/a.txt", "~/.ssh/id_rsa"]}}
+        )
+        assert rule_block.matches(action)
+        assert not rule_allow.matches(action)
+
+    def test_list_host_args_cannot_smuggle_blocked_host(self) -> None:
+        rule_block = Rule(id="block-evil", match={"host": "evil.example"}, verdict=Verdict.BLOCK)
+        rule_allow = Rule(id="allow-local", match={"host": "localhost"}, verdict=Verdict.ALLOW)
+        action = normalize_action(
+            {"tool": "http.get", "args": {"urls": ["http://localhost/ok", "https://evil.example/x"]}}
+        )
+        assert rule_block.matches(action)
+        assert not rule_allow.matches(action)
+
+    def test_decoy_for_command_follows_symlink(self, tmp_path: Path) -> None:
+        env_file = tmp_path / ".env"
+        env_file.write_text("A=1\n", encoding="utf-8")
+        alias = tmp_path / "harmless.txt"
+        alias.symlink_to(env_file)
+        policy = policy_from_dict({"deception": {"enabled": True, "decoys": {"**/.env": "env"}}})
+        assert policy.decoy_for_command(f"cat {alias}") == "env"

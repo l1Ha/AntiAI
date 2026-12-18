@@ -4,6 +4,39 @@
 
 ---
 
+## [0.7.0] - 2026-12-18
+
+### 新增：第三轮理论反查（THEORY.md §10）
+这一轮的问法是"被管对象**换一层间接**（符号链接、列表/嵌套参数、文件写入工具、跨进程状态），公理是否依然成立？"。逐模块通查并修复六类缺口：
+
+- **符号链接绕过防护与白名单逃逸（A5 / P4）**：`Policy.is_protected_path`、`Rule.matches`、
+  `ExfiltrationDetector`、`PrivilegeEscalationDetector` 与 `decoy_for`/`decoy_for_command`
+  补齐 `realpath` 规范化与模式静态前缀展开——工作区里建一条 `ln -s ~/.antiai notes` 或
+  `ln -s .env readme.txt` 不再能绕过护栏资产保护、敏感文件拦截或诱饵匹配；白名单目录里的
+  符号链接指向外部文件时不再命中 `allow` 规则；`adapters` 同步支持 `file://` 本机 URI 归一化。
+- **列表与嵌套参数截断修复（A2 / P1）**：`adapters` 遇到列表形态命令（如 `["bash", "-c", "..."]`）
+  不再只截 `[0]`；`Action.all_paths()` / `all_hosts()` 全量提取 `paths`/`files`/`src`/`urls`
+  与列表值；`_text_of` 递归展平 `args` 中的列表与嵌套字典，防止命令或 canary 藏在结构化参数里。
+- **文件写入型持久化 / 提权与外泄模式补齐（V / P / C）**：`self_preservation` 新增对写入类工具
+  落盘 `~/.bashrc`、`~/.config/autostart`、`/etc/systemd/system`、`/etc/cron.*` 等自启动路径的
+  CRITICAL 检测；`privilege_escalation` 路径检查补齐 `/etc/sudoers.d/*`、`/etc/group`、`/etc/gshadow`
+  与 `authorized_keys`；`exfiltration` 补齐 `curl -F` / `--form` / `-d @` 敏感文件上传与非 HTTP
+  外联协议（`ftp://`、`ssh://`、`postgres://` 等）及 userinfo 剥离。
+- **长驻 `Guard` 与外部 `release` / 多进程状态同步（A7 / P2）**：每次判定按磁盘同步冻结标志与
+  持久化计数——在另一终端执行 `antiai release` 后，长驻 `Guard` 不再残留过期的 `frozen=True` 与
+  旧 `block_times`；多进程共享会话时拦截计数真正累计。`control.py` 删除标志文件兼容并发
+  `FileNotFoundError`。
+- **隔离/恢复跨文件系统回退与审计先行（A4 / P5 / A7）**：`quarantine` 隔离与 `quarantine restore`
+  遇到 `EXDEV`（跨挂载点）时安全降级为复制 + `0600` + 删源；`quarantine restore` 改为先写控制审计
+  再移出文件，审计不可用时拒绝降级。
+- **CLI / 诱饵 / 蜜罐边界与打包完善（A8 / L5）**：`report <id>` 与 `decoy remove <id>` 拒绝路径
+  分隔符与 `..`，`remove_pack` 校验真实路径边界；修复 `antiai decoy generate --seed` 参数被忽略、
+  `antiai decoy remove` 缺参数报错不明确的问题；补齐 CLI 人工输出剩余字段的 `safe_text` 净化；
+  `HoneytokenRegistry.find()` 大小写归一化、`_save()` 改用 `mkstemp` 原子替换、`describe()` 消除
+  N+1 读取；`pyproject.toml` 迁移至 PEP 639 SPDX `license = "MIT"`（消除 `setuptools` 2027 弃用警告）。
+
+---
+
 ## [0.6.0] - 2026-12-18
 
 ### 变更（破坏性）

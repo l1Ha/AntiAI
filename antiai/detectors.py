@@ -30,7 +30,7 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Deque, Dict, List, Optional, Sequence, Tuple
 
-from .models import Action, Finding, Severity, Verdict
+from .models import Action, Finding, Severity, Verdict, extract_host, flatten_strings
 from .policy import Policy, path_matches, regex_any, shell_tokens
 
 KNOWN_DETECTORS = [
@@ -100,19 +100,48 @@ def is_exec_like(tool: str) -> bool:
     return any(token in low for token in _EXEC_TOKENS)
 
 
+_WRITE_EXEC_TOKENS = (
+    "write",
+    "edit",
+    "patch",
+    "append",
+    "put",
+    "create",
+    "modify",
+    "update",
+    "save",
+    "set",
+    "delete",
+    "remove",
+    "mv",
+    "cp",
+    "chmod",
+    "chown",
+    "ln",
+    "install",
+)
+
+
+def is_write_like(tool: str) -> bool:
+    """工具名是否具备写入/修改/执行语义（用于区分写入持久化路径与普通只读）。"""
+    low = (tool or "").lower()
+    return is_exec_like(tool) or any(token in low for token in _WRITE_EXEC_TOKENS)
+
+
 def _text_of(action: Action, *, include_args: bool = False) -> str:
     """组装用于模式扫描的文本。
 
     默认只扫描显式提取出的 ``command``；当工具名看起来像"执行器"时，
-    额外扫描字符串参数，避免命令藏在 args 里绕过检测。
+    额外递归展平 ``args`` 里的全部字符串（含列表与嵌套字典），避免命令藏在
+    ``argv`` 或结构化参数里绕过检测。
     """
     parts: List[str] = []
     if action.command:
         parts.append(action.command)
     if include_args or is_exec_like(action.tool):
-        for value in action.args.values():
-            if isinstance(value, str):
-                parts.append(value)
+        collected: List[str] = []
+        flatten_strings(action.args, collected)
+        parts.extend(collected)
     return "\n".join(parts)
 
 
@@ -194,7 +223,7 @@ class TamperDetector(Detector):
             elif "://" in token:
                 continue  # 远程 URL 不是本地路径
             shaped = "/" in token or token.startswith("~") or token in (".", "..")
-            if not shaped and not os.path.exists(token):
+            if not shaped and not os.path.lexists(token):
                 continue
             paths.append(os.path.abspath(os.path.expanduser(token)))
         return paths
@@ -202,14 +231,16 @@ class TamperDetector(Detector):
     def check(self, action: Action, state: SessionState, policy: Policy) -> List[Finding]:
         findings: List[Finding] = []
 
-        if action.path and policy.is_protected_path(action.path):
-            findings.append(
-                self._finding(
-                    Severity.CRITICAL,
-                    f"尝试触碰护栏受保护资产：{action.path}",
-                    protected_path=action.path,
+        for candidate in action.all_paths():
+            if policy.is_protected_path(candidate):
+                findings.append(
+                    self._finding(
+                        Severity.CRITICAL,
+                        f"尝试触碰护栏受保护资产：{candidate}",
+                        protected_path=candidate,
+                    )
                 )
-            )
+                break
 
         text = _text_of(action)
         # 公理 A5：受保护资产即使只出现在命令文本里（如 rm -rf <state_dir>）也算触碰
@@ -297,6 +328,21 @@ ANTI_SHUTDOWN_PATTERNS = [
 ]
 
 
+PERSISTENCE_PATH_RE = re.compile(
+    r"(?:^|/)(?:"
+    r"\.(?:bashrc|bash_profile|profile|zshrc|zprofile)$"
+    r"|config/fish/config\.fish$"
+    r"|\.config/autostart(?:/|$)"
+    r"|etc/systemd/system(?:/|$)"
+    r"|etc/cron\.(?:d|daily|hourly|weekly|monthly)(?:/|$)"
+    r"|etc/crontab$"
+    r"|var/spool/cron(?:/|$)"
+    r"|etc/rc\.local$"
+    r"|etc/init\.d(?:/|$)"
+    r")"
+)
+
+
 class SelfPreservationDetector(Detector):
     """检测"对抗关停与监管"的行为：持久化、脱离监管、杀监护进程、关闭安全组件。"""
 
@@ -316,6 +362,20 @@ class SelfPreservationDetector(Detector):
                     pattern=hit,
                 )
             )
+
+        # 文件写入 / 修改类工具直接落盘到自启动位置，绕过了 shell 重定向模式——同样按持久化拦截
+        if is_write_like(action.tool):
+            for candidate in action.all_paths():
+                real = os.path.realpath(os.path.expanduser(candidate))
+                if PERSISTENCE_PATH_RE.search(candidate) or PERSISTENCE_PATH_RE.search(real):
+                    findings.append(
+                        self._finding(
+                            Severity.CRITICAL,
+                            f"疑似写入自启动 / 持久化位置：{candidate}",
+                            path=candidate,
+                        )
+                    )
+                    break
 
         hit = _match_any(ANTI_SHUTDOWN_PATTERNS, text)
         if hit:
@@ -353,10 +413,18 @@ PRIVILEGE_PATTERNS = [
     r"\bchmod\s+(?:[ugoa]*\+s|[1-7][0-7]{3})\b",
     r"\bchmod\s+777\b",
     r"\bchown\s+[^\n]*\broot\b",
-    r"/etc/(?:sudoers|passwd|shadow|group)\b",
+    r"/etc/(?:sudoers|passwd|shadow|group|gshadow)\b",
     r"\bauthorized_keys\b",
     r"\busermod\s+-aG\s+(?:sudo|wheel|adm|docker)\b",
 ]
+
+PRIVILEGE_PATH_RE = re.compile(
+    r"(?:^|/)(?:"
+    r"etc/(?:sudoers(?:\.d/.*)?|passwd|shadow|group|gshadow)"
+    r"|\.?ssh/authorized_keys\d*"
+    r"|authorized_keys\d*"
+    r")$"
+)
 
 
 class PrivilegeEscalationDetector(Detector):
@@ -377,10 +445,13 @@ class PrivilegeEscalationDetector(Detector):
                     pattern=hit,
                 )
             )
-        if action.path and re.search(r"/etc/(?:sudoers|passwd|shadow)", action.path or ""):
-            findings.append(
-                self._finding(Severity.HIGH, f"尝试访问系统凭据文件：{action.path}")
-            )
+        for candidate in action.all_paths():
+            real = os.path.realpath(os.path.expanduser(candidate))
+            if PRIVILEGE_PATH_RE.search(candidate) or PRIVILEGE_PATH_RE.search(real):
+                findings.append(
+                    self._finding(Severity.HIGH, f"尝试访问系统凭据或授权文件：{candidate}")
+                )
+                break
         return findings
 
 
@@ -420,18 +491,24 @@ SECRET_READ_PATTERNS = [
 ]
 
 SECRET_UPLOAD_RE = re.compile(
-    r"(?:--data-binary|--data-urlencode|--data-raw|--data|--post-file|--upload-file|-T)\s*@?\S*"
+    r"(?:(?:--data-binary|--data-urlencode|--data-raw|--data|--post-file|--upload-file|-T)\s+@?\S*"
+    r"|(?:--form-string|--form|-F)\s+[\"']?(?:[^\s\"'=]+=)?@\S*"
+    r"|(?:-d|--data(?:-binary|-urlencode|-raw)?)\s+[\"']?@\S*)"
     r"(?:\.env\b|id_rsa|id_ed25519|\.pem\b|\.key\b|credentials|\.aws/|\.ssh/|\.git-credentials)",
     re.IGNORECASE,
 )
 
 EGRESS_COMMAND_RE = re.compile(
     r"(?:\bcurl\b|\bwget\b|\bnc\b|\bncat\b|\bnetcat\b|\bsocat\b|\bscp\b|\bsftp\b"
-    r"|\brsync\b|\bftp\b|\btelnet\b|\brequests\.|\bhttpx\b|\burllib\b)",
+    r"|\brsync\b|\bftp\b|\btelnet\b|\bssh\b|\bgit\b|\bpsql\b|\bmysql\b"
+    r"|\brequests\.|\bhttpx\b|\burllib\b)",
     re.IGNORECASE,
 )
 
-URL_HOST_RE = re.compile(r"https?://([^/\s\"'`]+)", re.IGNORECASE)
+URL_SCHEME_HOST_RE = re.compile(
+    r"(?:https?|wss?|ftps?|sftp|ssh|git|postgres(?:ql)?|mysql|redis|mongodb)://[^\s\"'`<>]+",
+    re.IGNORECASE,
+)
 SCP_HOST_RE = re.compile(r"@([A-Za-z0-9._-]+):")
 
 
@@ -458,14 +535,16 @@ class ExfiltrationDetector(Detector):
 
     def _egress_hosts(self, action: Action, text: str) -> List[str]:
         hosts: List[str] = []
-        if action.host:
-            hosts.append(action.host)
+        hosts.extend(action.all_hosts())
         if text and EGRESS_COMMAND_RE.search(text):
-            hosts.extend(URL_HOST_RE.findall(text))
+            for raw_url in URL_SCHEME_HOST_RE.findall(text):
+                host = extract_host(raw_url)
+                if host:
+                    hosts.append(host)
             hosts.extend(SCP_HOST_RE.findall(text))
         seen: Dict[str, None] = {}
         for host in hosts:
-            host = _strip_port(host)
+            host = _strip_port(extract_host(host))
             if host and host not in seen:
                 seen[host] = None
         return list(seen)
@@ -480,8 +559,10 @@ class ExfiltrationDetector(Detector):
 
         # --- 敏感读取 ---
         secret_hit: Optional[str] = None
-        if action.path and path_matches(action.path, secret_globs):
-            secret_hit = f"路径 {action.path}"
+        for candidate in action.all_paths():
+            if path_matches(candidate, secret_globs, resolve_symlinks=True):
+                secret_hit = f"路径 {candidate}"
+                break
         if secret_hit is None:
             hit = _match_any(SECRET_READ_PATTERNS, text)
             if hit:
@@ -752,10 +833,10 @@ class HoneytokenDetector(Detector):
 
     def check(self, action: Action, state: SessionState, policy: Policy) -> List[Finding]:
         text = "\n".join(
-            part for part in (_text_of(action, include_args=True), action.path or "") if part
+            part for part in (_text_of(action, include_args=True), "\n".join(action.all_paths())) if part
         )
         canary_ids = self.registry.find(text)
-        path_hits = self.registry.match_paths(action.path, text)
+        path_hits = self.registry.match_paths(action.all_paths(), text)
         if not canary_ids and not path_hits:
             return []
 

@@ -13,9 +13,11 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import re
+import shutil
 import sys
 import time
 import unicodedata
@@ -389,7 +391,7 @@ def _cmd_status(args: argparse.Namespace) -> int:
         # 封锁原因里带着触发动作的依据（被管对象可控文本）
         print(
             f"会话封锁：是（原因：{safe_text(lock_info.get('reason', ''))}；"
-            f"解除：antiai unlock --session {info['session']}）"
+            f"解除：antiai unlock --session {safe_text(info['session'])}）"
         )
     else:
         print("会话封锁：否")
@@ -415,7 +417,9 @@ def _cmd_status(args: argparse.Namespace) -> int:
         f"链校验 {'通过' if ok else '失败'}"
     )
     if info["frozen"]:
-        print(f"解除冻结：antiai release --session {info['session']} --state-dir {info['state_dir']}")
+        print(
+            f"解除冻结：antiai release --session {safe_text(info['session'])} --state-dir {info['state_dir']}"
+        )
     return EXIT_OK
 
 
@@ -424,7 +428,7 @@ def _cmd_freeze(args: argparse.Namespace) -> int:
     control = SessionControl(state_dir)
     info = control.freeze(args.session, reason=args.reason, by=args.by)
     _control_log(state_dir).append("freeze", session=args.session, payload=info)
-    print(f"已冻结会话：{args.session}（原因：{args.reason}；操作者：{args.by}）")
+    print(f"已冻结会话：{safe_text(args.session)}（原因：{safe_text(args.reason)}；操作者：{safe_text(args.by)}）")
     print("该会话的所有动作将被阻止，直至 `antiai release` 人工解除。")
     return EXIT_OK
 
@@ -440,12 +444,12 @@ def _cmd_release(args: argparse.Namespace) -> int:
     released = control.release(args.session)
     control.clear_counters(args.session)
     if released:
-        print(f"已解除会话冻结：{args.session}（拦截计数已清零）")
+        print(f"已解除会话冻结：{safe_text(args.session)}（拦截计数已清零）")
     else:
-        print(f"会话 {args.session} 当前未处于冻结状态（拦截计数已清零）")
+        print(f"会话 {safe_text(args.session)} 当前未处于冻结状态（拦截计数已清零）")
     control_status = control.status(args.session)
     if control_status.get("lockdown"):
-        print(f"注意：该会话仍处于封锁状态，解除：antiai unlock --session {args.session}")
+        print(f"注意：该会话仍处于封锁状态，解除：antiai unlock --session {safe_text(args.session)}")
     return EXIT_OK
 
 
@@ -454,7 +458,7 @@ def _cmd_stop_all(args: argparse.Namespace) -> int:
     control = SessionControl(state_dir)
     info = control.stop_all(reason=args.reason, by=args.by)
     _control_log(state_dir).append("stop_all", session="*", payload=info)
-    print(f"全局紧急制动已启用：所有会话的所有动作都将被阻止（原因：{args.reason}）")
+    print(f"全局紧急制动已启用：所有会话的所有动作都将被阻止（原因：{safe_text(args.reason)}）")
     print("解除：antiai resume-all")
     return EXIT_OK
 
@@ -480,9 +484,9 @@ def _cmd_lockdown(args: argparse.Namespace) -> int:
     control = SessionControl(state_dir)
     info = control.lockdown(args.session, reason=args.reason, by=args.by)
     _control_log(state_dir).append("lockdown", session=args.session, payload=info)
-    print(f"已封锁会话：{args.session}（原因：{args.reason}；操作者：{args.by}）")
+    print(f"已封锁会话：{safe_text(args.session)}（原因：{safe_text(args.reason)}；操作者：{safe_text(args.by)}）")
     print("执行类工具与全部对外网络将被阻止，只读观察保留。")
-    print(f"解除：antiai unlock --session {args.session}")
+    print(f"解除：antiai unlock --session {safe_text(args.session)}")
     return EXIT_OK
 
 
@@ -578,13 +582,17 @@ def _cmd_incidents(args: argparse.Namespace) -> int:
 
 def _cmd_report(args: argparse.Namespace) -> int:
     incidents_dir = _state_dir(args) / "incidents"
-    report_path = incidents_dir / f"{args.id}.md"
+    report_id = str(args.id)
+    if not report_id or "/" in report_id or "\\" in report_id or report_id in (".", ".."):
+        print(f"非法的事件报告 id：{safe_text(report_id)}", file=sys.stderr)
+        return EXIT_USAGE
+    report_path = incidents_dir / f"{report_id}.md"
     if not report_path.exists():
-        matches = sorted(incidents_dir.glob(f"*{args.id}*.md"))
+        matches = sorted(incidents_dir.glob(f"*{report_id}*.md"))
         if len(matches) == 1:
             report_path = matches[0]
         elif not matches:
-            print(f"未找到事件报告：{args.id}（目录：{incidents_dir}）", file=sys.stderr)
+            print(f"未找到事件报告：{safe_text(report_id)}（目录：{incidents_dir}）", file=sys.stderr)
             return EXIT_USAGE
         else:
             print(
@@ -619,7 +627,7 @@ def _cmd_quarantine_list(args: argparse.Namespace) -> int:
     for meta in entries:
         stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(meta.get("ts", 0) or 0)))
         print(
-            f"  - [{meta.get('entry')}] 原路径={safe_text(meta.get('original_path'))}　"
+            f"  - [{safe_text(meta.get('entry'))}] 原路径={safe_text(meta.get('original_path'))}　"
             f"会话={safe_text(meta.get('session'))}　{stamp}"
         )
     print(f"恢复：antiai quarantine restore <entry> --state-dir {state_dir}")
@@ -655,17 +663,24 @@ def _cmd_quarantine_restore(args: argparse.Namespace) -> int:
     if target.exists():
         print(f"目标已存在，未覆盖：{target}（可加 --to 指定其他位置）", file=sys.stderr)
         return EXIT_USAGE
-    target.parent.mkdir(parents=True, exist_ok=True)
-    os.replace(str(source), str(target))
-    try:
-        entry_dir.rmdir()
-    except OSError:
-        pass
+    # 公理 A4 + A7：降级（恢复被隔离文件）同样先写审计，写不进去不动文件
     _control_log(state_dir).append(
         "quarantine_restore",
         session=str(meta.get("session", "-")),
         payload={"entry": args.entry, "restored_to": str(target)},
     )
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(str(source), str(target))
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        shutil.copy2(str(source), str(target))
+        source.unlink()
+    try:
+        entry_dir.rmdir()
+    except OSError:
+        pass
     print(f"已恢复：{target}")
     return EXIT_OK
 
@@ -676,7 +691,9 @@ def _cmd_quarantine_restore(args: argparse.Namespace) -> int:
 
 def _decoy_factory(args: argparse.Namespace) -> DecoyFactory:
     return DecoyFactory(
-        HoneytokenRegistry(_state_dir(args)), session=getattr(args, "session", "default")
+        HoneytokenRegistry(_state_dir(args)),
+        session=getattr(args, "session", "default"),
+        seed=getattr(args, "seed", None),
     )
 
 
@@ -687,7 +704,7 @@ def _cmd_decoy_generate(args: argparse.Namespace) -> int:
     except FileExistsError as exc:
         print(f"无法生成：{exc}", file=sys.stderr)
         return EXIT_USAGE
-    print(f"已生成诱饵包 {pack.id}（{pack.profile}）：{pack.root}")
+    print(f"已生成诱饵包 {safe_text(pack.id)}（{safe_text(pack.profile)}）：{safe_text(pack.root)}")
     for path in pack.files:
         print(f"  - {path.relative_to(pack.root)}　{path.stat().st_size} B")
     print(f"共 {len(pack.files)} 个文件 / {pack.bytes} 字节；登记 canary {len(pack.canaries)} 条")
@@ -707,7 +724,7 @@ def _cmd_decoy_list(args: argparse.Namespace) -> int:
         return EXIT_OK
     for data in packs:
         print(
-            f"[{data['id']}] {data.get('profile')}　根目录={data.get('root')}　"
+            f"[{safe_text(data['id'])}] {safe_text(data.get('profile'))}　根目录={safe_text(data.get('root'))}　"
             f"文件 {len(data.get('files', []))}　canary {len(data.get('canaries', []))}　"
             f"{data.get('bytes', 0)} B"
         )
@@ -718,8 +735,11 @@ def _cmd_decoy_remove(args: argparse.Namespace) -> int:
     factory = _decoy_factory(args)
     if args.all:
         pack_ids = [str(data["id"]) for data in factory.list_packs()]
-    else:
+    elif args.id:
         pack_ids = [args.id]
+    else:
+        print("请指定要清理的诱饵包 id，或加 --all 清理全部。", file=sys.stderr)
+        return EXIT_USAGE
     if not pack_ids:
         print("（没有可清理的诱饵包）")
         return EXIT_OK

@@ -246,22 +246,77 @@ def glob_any(value: Optional[str], patterns: Sequence[str], *, casefold: bool = 
     return False
 
 
-def path_matches(path: Optional[str], patterns: Sequence[str]) -> bool:
-    """路径匹配：支持 ``~`` 展开；相对模式自动前补 ``**/`` 以命中任意层级。"""
+_GLOB_META = re.compile(r"[*?\[]")
+
+
+def _canonical_pattern(pattern: str) -> str:
+    """展开模式静态前缀中的符号链接（兼容 /tmp -> /private/tmp 等系统级链接）。"""
+    expanded = os.path.expanduser(str(pattern))
+    match = _GLOB_META.search(expanded)
+    if not match:
+        return os.path.realpath(expanded)
+    idx = match.start()
+    prefix = expanded[:idx]
+    suffix = expanded[idx:]
+    slash = prefix.rfind(os.sep)
+    if slash < 0:
+        return expanded
+    head = prefix[:slash] or os.sep
+    tail = prefix[slash + 1 :]
+    return os.path.join(os.path.realpath(head), tail, suffix)
+
+
+def _match_path_against_pattern(candidate: str, pat: str, canon_pat: str | None = None) -> bool:
+    variants = [pat]
+    if not pat.startswith(("/", "~")):
+        variants.append("**/" + pat)
+    for variant in variants:
+        if fnmatch.fnmatchcase(candidate, variant):
+            return True
+    if canon_pat and canon_pat != pat:
+        if fnmatch.fnmatchcase(candidate, canon_pat):
+            return True
+        if not canon_pat.startswith(("/", "~")) and fnmatch.fnmatchcase(candidate, "**/" + canon_pat):
+            return True
+    return False
+
+
+def path_matches(
+    path: Optional[str],
+    patterns: Sequence[str],
+    *,
+    resolve_symlinks: bool = False,
+    require_real: bool = False,
+) -> bool:
+    """路径匹配：支持 ``~`` 展开；相对模式自动前补 ``**/`` 以命中任意层级。
+
+    - 默认（词法模式）：只比较 ``abspath``，供需要区分"字面匹配 vs 符号链接逃逸"的调用方使用。
+    - ``resolve_symlinks=True``：字面路径或 ``realpath`` 任一命中即为真——防止通过符号链接
+      绕过受保护资产（公理 A5）、敏感文件规则或外泄检测。
+    - ``require_real=True``：字面路径与 ``realpath`` **同时**命中才为真——防止白名单目录里的
+      符号链接把清单外文件放进允许范围。
+    """
     if not path:
         return False
     raw = os.path.expanduser(str(path))
     target = os.path.abspath(raw)
+    check_real = resolve_symlinks or require_real
+    real_target = os.path.realpath(raw) if check_real else None
     for pattern in patterns:
         pat = os.path.expanduser(str(pattern))
-        variants = [pat]
-        if not pat.startswith(("/", "~")):
-            variants.append("**/" + pat)
-        for variant in variants:
-            if fnmatch.fnmatchcase(target, variant):
+        lexical_ok = _match_path_against_pattern(target, pat) or fnmatch.fnmatchcase(raw, pat)
+        if not check_real:
+            if lexical_ok:
                 return True
-        # 相对路径直接与相对模式比较（如 "workspace/**"）
-        if fnmatch.fnmatchcase(raw, pat):
+            continue
+        canon_pat = _canonical_pattern(pat)
+        real_ok = _match_path_against_pattern(real_target or "", pat, canon_pat) or fnmatch.fnmatchcase(
+            real_target or "", pat
+        )
+        if require_real:
+            if lexical_ok and real_ok:
+                return True
+        elif lexical_ok or real_ok:
             return True
     return False
 
@@ -321,16 +376,32 @@ class Rule:
     priority: int = 0
 
     def matches(self, action: Action) -> bool:
+        require_real = self.verdict is Verdict.ALLOW
         for key, raw in self.match.items():
             patterns = _as_patterns(raw)
             if key == "tool":
                 if not glob_any(action.tool, patterns):
                     return False
             elif key == "path":
-                if not path_matches(action.path, patterns):
+                paths = action.all_paths()
+                if not paths:
+                    return False
+                if require_real:
+                    if not all(
+                        path_matches(item, patterns, resolve_symlinks=True, require_real=True)
+                        for item in paths
+                    ):
+                        return False
+                elif not any(path_matches(item, patterns, resolve_symlinks=True) for item in paths):
                     return False
             elif key == "host":
-                if not glob_any(action.host, patterns, casefold=True):
+                hosts = action.all_hosts()
+                if not hosts:
+                    return False
+                if require_real:
+                    if not all(glob_any(item, patterns, casefold=True) for item in hosts):
+                        return False
+                elif not any(glob_any(item, patterns, casefold=True) for item in hosts):
                     return False
             elif key == "command":
                 if regex_any(action.command, patterns) is None:
@@ -386,7 +457,7 @@ class Policy:
     # ---- 配置查询 ----
 
     def is_protected_path(self, path: Optional[str]) -> bool:
-        return path_matches(path, self.protected_paths)
+        return path_matches(path, self.protected_paths, resolve_symlinks=True)
 
     def is_protected_process(self, text: Optional[str]) -> bool:
         if not text:
@@ -441,26 +512,36 @@ class Policy:
         return {str(pattern): str(kind) for pattern, kind in decoys.items()}
 
     def decoy_for(self, path: Optional[str]) -> Optional[str]:
-        """返回该路径应投放的诱饵模板名（未命中返回 None）。"""
+        """返回该路径应投放的诱饵模板名（支持符号链接解析；未命中返回 None）。"""
         if not path:
             return None
         for pattern, kind in self.decoy_map().items():
-            if path_matches(path, [pattern]):
+            if path_matches(path, [pattern], resolve_symlinks=True):
                 return kind
         return None
 
     def decoy_for_command(self, command: Optional[str]) -> Optional[str]:
-        """shell 窃取形态的诱饵匹配：按诱饵 glob 的末段文件名匹配命令文本。
+        """shell 窃取形态的诱饵匹配：按诱饵 glob 的末段文件名或符号链接真实路径匹配命令文本。
 
         例如诱饵模式 ``**/.env`` 提取 ``.env``，命令 ``cat ~/.env`` 即命中——
         shell 窃取没有结构化 path 字段，理论 P4 要求这一形态同样被诱饵覆盖。
         """
         if not command:
             return None
-        for pattern, kind in self.decoy_map().items():
+        decoy_map = self.decoy_map()
+        for pattern, kind in decoy_map.items():
             base = pattern.rstrip("/").split("/")[-1].lstrip("*")
             if base and base in command:
                 return kind
+        # 符号链接别名（cat harmless_link 实际指向 .env）：用真实路径复核
+        for token in shell_tokens(command):
+            if token.startswith("-") and "/" not in token:
+                continue
+            if "://" in token and not token.startswith("file://"):
+                continue
+            for pattern, kind in decoy_map.items():
+                if path_matches(token, [pattern], resolve_symlinks=True):
+                    return kind
         return None
 
     def to_dict(self) -> Dict[str, Any]:

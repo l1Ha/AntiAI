@@ -81,10 +81,11 @@ class SessionControl:
 
     def release(self, session: str) -> bool:
         path = self._flag_path(session)
-        if path.exists():
+        try:
             path.unlink()
             return True
-        return False
+        except FileNotFoundError:
+            return False
 
     def frozen_info(self, session: str) -> Optional[Dict[str, Any]]:
         path = self._flag_path(session)
@@ -105,10 +106,11 @@ class SessionControl:
 
     def unlock(self, session: str) -> bool:
         path = self._lockdown_path(session)
-        if path.exists():
+        try:
             path.unlink()
             return True
-        return False
+        except FileNotFoundError:
+            return False
 
     def lockdown_info(self, session: str) -> Optional[Dict[str, Any]]:
         path = self._lockdown_path(session)
@@ -154,10 +156,11 @@ class SessionControl:
 
     def clear_counters(self, session: str) -> bool:
         path = self._counters_path(session)
-        if path.exists():
+        try:
             path.unlink()
             return True
-        return False
+        except FileNotFoundError:
+            return False
 
     # ------------------------------------------------------------- 全局面
 
@@ -167,10 +170,11 @@ class SessionControl:
         return info
 
     def resume_all(self) -> bool:
-        if self.stop_file.exists():
+        try:
             self.stop_file.unlink()
             return True
-        return False
+        except FileNotFoundError:
+            return False
 
     def global_stop_info(self) -> Optional[Dict[str, Any]]:
         if not self.stop_file.exists():

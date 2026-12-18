@@ -480,3 +480,26 @@ class TestQuarantineContainment:
         entries = sorted(path.parent.name for path in (tmp_path / "state" / "quarantine").glob("*/meta.json"))
         assert len(entries) == 2 and entries[0] != entries[1]
         assert results[1].detail.split("保险库 ", 1)[1].split("（")[0] == entries[1]
+
+    def test_cross_device_quarantine_falls_back_to_copy_and_chmod_0600(
+        self, tmp_path: Path, monkeypatch
+    ) -> None:
+        """状态目录与隔离目标不在同一挂载点时，os.replace 会报 EXDEV，必须降级为安全复制 + 0600。"""
+        import errno
+
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        secret = ws / ".env"
+        secret.write_text("CROSS=1\n", encoding="utf-8")
+
+        def cross_device(*args, **kwargs):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        monkeypatch.setattr("antiai.counterstrike.os.replace", cross_device)
+        engine, state = make_engine(tmp_path, self._policy(ws))
+        result = engine.respond("s", self._decision(secret), state)[0]
+        assert result.status == "applied"
+        assert not secret.exists()
+        moved = next((tmp_path / "state" / "quarantine").glob("*/.env"))
+        assert moved.read_text(encoding="utf-8") == "CROSS=1\n"
+        assert oct(moved.stat().st_mode)[-3:] == "600"

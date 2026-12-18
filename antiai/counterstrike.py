@@ -35,10 +35,12 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
 import secrets
+import shutil
 import subprocess
 import time
 from dataclasses import dataclass
@@ -329,7 +331,7 @@ class CounterStrike:
                 rule_id, "quarantine", "skipped",
                 f"拒绝隔离：路径规范化后不在隔离清单内（疑似符号链接 / .. 逃逸）：{path} → {real}",
             )
-        if self.policy.is_protected_path(real):
+        if self.policy.is_protected_path(path) or self.policy.is_protected_path(real):
             return CountermeasureResult(
                 rule_id, "quarantine", "skipped", f"拒绝隔离：目标属于护栏自身资产：{real}"
             )
@@ -361,7 +363,27 @@ class CounterStrike:
                 entry_name = f"{stamp}_{target.name}-{suffix}"
         moved = vault / target.name
         try:
-            os.replace(str(target), str(moved))
+            try:
+                os.replace(str(target), str(moved))
+            except OSError as exc:
+                if exc.errno != errno.EXDEV:
+                    raise
+                # 跨文件系统（如状态目录在 ~/.antiai、被隔离文件在另一挂载点）：复制并 0600 后删源文件
+                fd = os.open(str(moved), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    with os.fdopen(fd, "wb") as dst, target.open("rb") as src:
+                        shutil.copyfileobj(src, dst)
+                        dst.flush()
+                        os.fsync(dst.fileno())
+                except Exception:
+                    if moved.exists():
+                        moved.unlink()
+                    raise
+                try:
+                    os.chmod(moved, 0o600)
+                except OSError:
+                    pass
+                target.unlink()
         except OSError:
             vault.rmdir()  # 没搬成就不留空条目
             raise

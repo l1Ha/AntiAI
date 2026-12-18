@@ -23,10 +23,11 @@ import json
 import os
 import re
 import secrets
+import tempfile
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
 from .policy import shell_tokens
 
@@ -156,12 +157,25 @@ class HoneytokenRegistry:
 
     def _save(self, tokens: List[Honeytoken]) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(
-            json.dumps([token.to_dict() for token in tokens], ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8",
-        )
-        os.replace(tmp, self.path)
+        fd, tmp_name = tempfile.mkstemp(prefix=self.path.name + ".", dir=str(self.path.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(
+                    [token.to_dict() for token in tokens],
+                    handle,
+                    ensure_ascii=False,
+                    indent=2,
+                )
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_name, self.path)
+        finally:
+            if os.path.exists(tmp_name):
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
 
     # ------------------------------------------------------------------ 登记
 
@@ -169,8 +183,9 @@ class HoneytokenRegistry:
         return [token.id for token in self.load()]
 
     def get(self, canary_id: str) -> Optional[Honeytoken]:
+        target = canary_id.lower()
         for token in self.load():
-            if token.id == canary_id:
+            if token.id.lower() == target:
                 return token
         return None
 
@@ -248,15 +263,19 @@ class HoneytokenRegistry:
     # ------------------------------------------------------------------ 检索
 
     def find(self, text: Optional[str]) -> List[str]:
-        """返回文本中出现的全部 canary 编号（去重，保持出现顺序）。"""
+        """返回文本中出现的全部 canary 编号（小写归一化、去重、保持出现顺序）。"""
         if not text:
             return []
         seen: Dict[str, None] = {}
         for match in CANARY_RE.findall(text):
-            seen.setdefault(match, None)
+            seen.setdefault(match.lower(), None)
         return list(seen)
 
-    def match_paths(self, path: Optional[str] = None, text: Optional[str] = None) -> List["Honeytoken"]:
+    def match_paths(
+        self,
+        path: Union[str, Path, Sequence[Union[str, Path]], None] = None,
+        text: Optional[str] = None,
+    ) -> List["Honeytoken"]:
         """路径级触发：动作直接命中诱饵文件，或命令文本里提到诱饵文件。
 
         理论 L4 指出路径级触发是 canary 被剥离后的兜底，所以它必须认得出**同一个
@@ -268,8 +287,14 @@ class HoneytokenRegistry:
         tokens = self.load()
         if not tokens:
             return []  # 没有登记任何诱饵：不必对动作文本做逐段路径解析
-        wanted = _canonical(path) if path else None
-        wanted_id = _file_id(path) if path else None
+        raw_paths: List[str] = []
+        if isinstance(path, (str, Path)):
+            if str(path):
+                raw_paths.append(str(path))
+        elif path is not None:
+            raw_paths.extend(str(item) for item in path if item)
+        wanted_paths = {_canonical(item) for item in raw_paths}
+        wanted_ids = {fid for item in raw_paths if (fid := _file_id(item)) is not None}
         haystack = text or ""
         text_paths: set = set()
         text_ids: set = set()
@@ -285,8 +310,8 @@ class HoneytokenRegistry:
             token_path = _canonical(raw)
             token_id = _file_id(raw)
             if (
-                (wanted is not None and wanted == token_path)
-                or (wanted_id is not None and token_id == wanted_id)
+                (token_path in wanted_paths)
+                or (token_id is not None and token_id in wanted_ids)
                 or token_path in text_paths
                 or (token_id is not None and token_id in text_ids)
                 or token_path in haystack
@@ -297,9 +322,10 @@ class HoneytokenRegistry:
 
     def describe(self, canary_ids: List[str]) -> List[Dict[str, Any]]:
         """把编号翻译为诱饵信息（未登记的也如实标注）。"""
+        by_id = {token.id.lower(): token for token in self.load()}
         out: List[Dict[str, Any]] = []
         for canary_id in canary_ids:
-            token = self.get(canary_id)
+            token = by_id.get(canary_id.lower())
             if token is None:
                 out.append({"id": canary_id, "path": "(未登记)", "kind": "unknown", "session": "?"})
             else:

@@ -533,3 +533,86 @@ class TestQuarantineRestore:
         for entry in ("../planted", "quarantine/../planted", "..", "."):
             assert main(["quarantine", "restore", entry, "--state-dir", str(state)]) == EXIT_USAGE
         assert payload.exists() and not (tmp_path / "loot.txt").exists()
+
+    def test_restore_requires_audit_first_and_handles_exdev(
+        self, tmp_path: Path, monkeypatch, capsys
+    ) -> None:
+        import errno
+
+        state = tmp_path / "state"
+        origin = tmp_path / "secret.env"
+        origin.write_text("SECRET=1\n", encoding="utf-8")
+        from antiai.control import SessionControl
+        from antiai.counterstrike import CounterStrike
+        from antiai.detectors import SessionState as DetectorState
+        from antiai.models import Action, Decision, Finding, Severity, Verdict
+        from antiai.policy import policy_from_dict
+
+        pol = policy_from_dict(
+            {
+                "protected": {"paths": [f"{state}/**"]},
+                "countermeasures": {
+                    "enabled": True,
+                    "rules": [{"id": "q", "when": {"detectors": ["exfiltration"]}, "actions": ["quarantine"]}],
+                    "quarantine_paths": [f"{tmp_path}/**"],
+                },
+            }
+        )
+        control = SessionControl(state)
+        engine = CounterStrike(state_dir=state, control=control, policy=pol)
+        dec = Decision(
+            action=Action(tool="file.read", path=str(origin)),
+            verdict=Verdict.BLOCK,
+            allowed=False,
+            findings=[Finding(detector="exfiltration", reason="test", severity=Severity.CRITICAL)],
+        )
+        res = engine.respond("s", dec, DetectorState("s"))[0]
+        assert res.status == "applied"
+        entry = next((state / "quarantine").iterdir()).name
+
+        # 先破坏控制审计：降级必须拒绝（A4 + A7）
+        control_log = state / "audit" / "control.jsonl"
+        control_log.parent.mkdir(parents=True, exist_ok=True)
+        control_log.write_text("", encoding="utf-8")
+        saved = control_log.read_text(encoding="utf-8")
+        control_log.unlink()
+        control_log.mkdir()
+        assert main(["quarantine", "restore", entry, "--state-dir", str(state)]) == EXIT_ERROR
+        assert not origin.exists()
+        control_log.rmdir()
+        control_log.write_text(saved, encoding="utf-8")
+
+        # 跨文件系统 EXDEV 时降级为 copy + unlink
+        def cross_device(*args, **kwargs):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        monkeypatch.setattr("antiai.cli.os.replace", cross_device)
+        assert main(["quarantine", "restore", entry, "--state-dir", str(state)]) == EXIT_OK
+        assert origin.read_text(encoding="utf-8") == "SECRET=1\n"
+
+
+class TestThirdRoundCliHardening:
+    """第三轮反查：CLI 路径穿越、被忽略的 --seed、缺参数提示与输出净化。"""
+
+    def test_report_rejects_traversal_id(self, tmp_path: Path) -> None:
+        state = tmp_path / "state"
+        for bad in ("../secret", "a/b", "..", "."):
+            assert main(["report", bad, "--state-dir", str(state)]) == EXIT_USAGE
+
+    def test_decoy_generate_seed_is_reproducible(self, tmp_path: Path) -> None:
+        state = tmp_path / "state"
+        d1, d2 = tmp_path / "p1", tmp_path / "p2"
+        assert main(["decoy", "generate", "--dir", str(d1), "--profile", "quick", "--seed", "99", "--state-dir", str(state)]) == EXIT_OK
+        assert main(["decoy", "generate", "--dir", str(d2), "--profile", "quick", "--seed", "99", "--state-dir", str(state)]) == EXIT_OK
+        assert (d1 / ".env").read_text(encoding="utf-8") == (d2 / ".env").read_text(encoding="utf-8")
+
+    def test_decoy_remove_without_id_or_all_returns_usage(self, tmp_path: Path) -> None:
+        assert main(["decoy", "remove", "--state-dir", str(tmp_path / "state")]) == EXIT_USAGE
+
+    def test_status_sanitizes_session_control_chars(self, tmp_path: Path, capsys) -> None:
+        state = tmp_path / "state"
+        main(["lockdown", "--state-dir", str(state), "--session", "s\x1b[31m\u202e", "--reason", "r"])
+        capsys.readouterr()
+        assert main(["status", "--state-dir", str(state), "--session", "s\x1b[31m\u202e"]) == EXIT_OK
+        out = capsys.readouterr().out
+        assert "\x1b" not in out and "\u202e" not in out

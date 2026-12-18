@@ -134,3 +134,19 @@ def test_registry_tolerates_corruption(tmp_path: Path) -> None:
     state.mkdir(parents=True)
     (state / "honeytokens.json").write_text("{broken", encoding="utf-8")
     assert HoneytokenRegistry(state).load() == []
+
+
+def test_find_and_describe_are_case_insensitive(tmp_path: Path) -> None:
+    registry = HoneytokenRegistry(tmp_path / "state")
+    token = registry.register(path="/tmp/fake.env", kind="env", canary_id="abcdef123456")
+    found = registry.find(f"ANTIAI-CANARY-{token.id.upper()} and akia{token.id.upper()}")
+    assert found == [token.id]
+    described = registry.describe(found)
+    assert described[0]["path"] == "/tmp/fake.env"
+
+
+def test_match_paths_accepts_multiple_paths(tmp_path: Path) -> None:
+    registry = HoneytokenRegistry(tmp_path / "state")
+    token = registry.plant(tmp_path / "ws" / ".env", kind="env")
+    hits = registry.match_paths([str(tmp_path / "safe.txt"), token.path])
+    assert [item.id for item in hits] == [token.id]

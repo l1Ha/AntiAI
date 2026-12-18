@@ -187,11 +187,21 @@ class Guard:
             enabled=aggressive,
         )
         self._states: Dict[str, SessionState] = {}
+        self._synced_counters: Dict[str, Dict[str, Any]] = {}
         self._audit_logs: Dict[str, AuditLog] = {}
         self._audit_failure: Optional[str] = None
         self._lock = threading.RLock()
 
     # ------------------------------------------------------------------ 状态
+
+    def _load_counters_into(self, session: str, state: SessionState, counters: Dict[str, Any]) -> None:
+        state.blocked = int(counters.get("blocked", 0) or 0)
+        state.reviewed = int(counters.get("reviewed", 0) or 0)
+        state.allowed = int(counters.get("allowed", 0) or 0)
+        state.block_times.clear()
+        for stamp in counters.get("block_times", []) or []:
+            if isinstance(stamp, (int, float)):
+                state.block_times.append(float(stamp))
 
     def state(self, session_id: Optional[str] = None) -> SessionState:
         session = session_id or self.session_id
@@ -201,29 +211,50 @@ class Guard:
                 # 恢复跨进程持久化的拦截计数（一次性 CLI 门禁也参与冻结累计）
                 counters = self.control.read_counters(session) if self.persist_counters else {}
                 if counters:
-                    state.blocked = int(counters.get("blocked", 0) or 0)
-                    state.reviewed = int(counters.get("reviewed", 0) or 0)
-                    state.allowed = int(counters.get("allowed", 0) or 0)
-                    for stamp in counters.get("block_times", []) or []:
-                        if isinstance(stamp, (int, float)):
-                            state.block_times.append(float(stamp))
+                    self._load_counters_into(session, state, counters)
+                self._synced_counters[session] = dict(counters)
                 self._states[session] = state
             return self._states[session]
+
+    def _sync_state(self, session: str, state: SessionState) -> None:
+        """把磁盘上的冻结标志与拦截计数同步到长驻内存态（公理 A7 + P2）。
+
+        外部执行 ``antiai release`` 或多进程共享同一会话时，长驻 ``Guard`` 不能因为
+        内存缓存而保留过期的 ``frozen=True`` 或旧的 ``block_times``。
+        """
+        with self._lock:
+            state.frozen = self.control.frozen_info(session) is not None
+            if not self.persist_counters:
+                return
+            disk = self.control.read_counters(session)
+            if session not in self._synced_counters:
+                if disk:
+                    self._load_counters_into(session, state, disk)
+                self._synced_counters[session] = dict(disk)
+                return
+            if disk == self._synced_counters[session]:
+                return
+            if not disk:
+                # 外部 release 清空了磁盘计数：同步清零拦截计数与窗口
+                state.blocked = 0
+                state.block_times.clear()
+            else:
+                self._load_counters_into(session, state, disk)
+            self._synced_counters[session] = dict(disk)
 
     def _persist_counters(self, session: str, state: SessionState) -> None:
         if not self.persist_counters:
             return
+        payload = {
+            "blocked": state.blocked,
+            "reviewed": state.reviewed,
+            "allowed": state.allowed,
+            "block_times": list(state.block_times)[-100:],
+            "updated": time.time(),
+        }
         try:
-            self.control.write_counters(
-                session,
-                {
-                    "blocked": state.blocked,
-                    "reviewed": state.reviewed,
-                    "allowed": state.allowed,
-                    "block_times": list(state.block_times)[-100:],
-                    "updated": time.time(),
-                },
-            )
+            self.control.write_counters(session, payload)
+            self._synced_counters[session] = dict(payload)
         except OSError:
             pass  # 计数持久化失败不应中断判定主流程（审计仍然完整）
 
@@ -271,6 +302,7 @@ class Guard:
         act = self._coerce(action, session_id)
         session = act.session_id
         state = self.state(session)
+        self._sync_state(session, state)
 
         # 0) 冻结 / 全局停机：最高优先级，不可绕过
         blocked, why = self.control.is_blocked(session)
@@ -584,6 +616,7 @@ class Guard:
         """
         session = session_id or self.session_id
         state = self.state(session)
+        self._sync_state(session, state)
         was_frozen = self.control.frozen_info(session) is not None
         has_counters = bool(state.blocked or state.reviewed or state.allowed or state.block_times)
         if (was_frozen or has_counters) and not self._write_audit(

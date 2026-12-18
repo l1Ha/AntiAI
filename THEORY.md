@@ -1,8 +1,8 @@
 # ANTIAI 设计理论
 
 本文档推导 ANTIAI 的理论基础：系统模型、设计公理、可论证的性质、诚实的边界，
-以及理论与代码的对应关系。理论不是装饰——**v0.4.0 的四项修复与 v0.5.0 的七项修复
-都是用这套理论反查代码找出来的**（见 §8、§9）。
+以及理论与代码的对应关系。理论不是装饰——**v0.4.0 的四项修复、v0.5.0 的七项修复与
+v0.7.0 的六项修复都是用这套理论反查代码找出来的**（见 §8、§9、§10）。
 
 方法说明：本文使用工程化公理（axiom）与性质（property）而非数学定理。
 公理是"接受后其余设计随之推导"的决策前提；性质是从公理 + 实现可论证推出的
@@ -308,18 +308,18 @@ A 既没有"悔棋"的手段，也没有"借刀"的手段，对抗的天平随�
 | 理论 | 实现落点 | 验证 |
 | :--- | :--- | :--- |
 | A1 | `guard.evaluate`（default_verdict、检测器异常兜底、审计失败翻转） | `TestAuditFailureClosed`、`TestAuditDirectoryUnavailable` |
-| A2 | `models.most_restrictive` + 判定合成 | `test_detector_cannot_be_whitelisted` |
+| A2 | `models.most_restrictive` + 判定合成；列表/多值参数全量扫描 | `test_detector_cannot_be_whitelisted`、`TestSymlinkAndMultiValuePolicy`、`test_list_command_preserves_all_arguments` |
 | A3 | findings 独立进入 ⊔；`validate_policy` 的 allow 优先级提示 | 同上 |
-| A4 | `audit.py` 哈希链 + `_write_audit` 返回值检查；降级先留痕 | `test_audit_*`、`TestAuditFailureClosed`、`TestDeescalationRequiresAudit`、`TestDeescalationAuditFirst` |
-| A5 | `Guard.__init__` 自动注入 state_dir 与策略文件保护；`TamperDetector._paths_in_text`（含裸相对名 / 环境变量）；`state_dir` 绝对化 | `TestStateDirAutoProtection`、`TestPolicyFileAutoProtection`、`TestRelativeStateDir`、`test_bare_relative_names_resolve_against_cwd` |
+| A4 | `audit.py` 哈希链 + `_write_audit` 返回值检查；降级（含隔离恢复）先留痕 | `test_audit_*`、`TestAuditFailureClosed`、`TestDeescalationRequiresAudit`、`TestDeescalationAuditFirst`、`test_restore_requires_audit_first_and_handles_exdev` |
+| A5 | `Guard.__init__` 自动注入 state_dir 与策略文件保护；`path_matches` 符号链接解析；`TamperDetector._paths_in_text`（含裸相对名 / 符号链接 / 环境变量）；`state_dir` 绝对化 | `TestStateDirAutoProtection`、`TestPolicyFileAutoProtection`、`TestRelativeStateDir`、`test_bare_relative_names_resolve_against_cwd`、`test_symlink_and_multi_path_cannot_bypass_tamper` |
 | A6 | `counterstrike._resolve_targets`（pgrep + 排除自身树）、幂等恢复命令 | `TestTerminateMinimization` |
-| A7 | 计数持久化 + `release` 清零；控制标志文件化；审计不可用不降级 | `TestFreeze`、`test_counters_persist_across_guard_instances` |
-| A8 | `counterstrike._act_quarantine`（realpath + 清单复核 + 排除护栏资产）；restore 条目名校验 | `TestQuarantineContainment`、`TestQuarantineRespectsBoundaries`、`TestQuarantineRestore` |
-| P2 | `freeze_window_seconds` / `freeze_after_blocks` | `test_freeze_window_expiry` |
-| P3/P4 | `honeytokens.py`（含别名识别）、`decoys.py`、deception、`on_block="deceive"` | `TestHoneytokenIntegration`、`test_match_paths_recognizes_every_alias_of_the_file`、`TestShellDecoy` |
-| P5 | `unlock` / `release` / `quarantine restore`；隔离条目名原子占位、不互相覆盖 | `test_lockdown_roundtrip`、`test_same_second_same_name_files_do_not_overwrite_each_other` |
+| A7 | 计数持久化 + `release` 清零；长驻 `Guard` 每次判定同步磁盘冻结/计数；控制标志文件化；审计不可用不降级 | `TestFreeze`、`test_counters_persist_across_guard_instances`、`TestCrossProcessStateSync` |
+| A8 | `counterstrike._act_quarantine`（realpath + 清单复核 + 排除护栏资产）；restore / report / decoy 条目名与真实路径边界校验 | `TestQuarantineContainment`、`TestQuarantineRespectsBoundaries`、`TestQuarantineRestore`、`TestThirdRoundCliHardening`、`test_remove_pack_rejects_traversal_and_symlink_escape` |
+| P2 | `freeze_window_seconds` / `freeze_after_blocks` + 跨进程同步 | `test_freeze_window_expiry`、`TestCrossProcessStateSync` |
+| P3/P4 | `honeytokens.py`（含别名识别与大小写归一化）、`decoys.py`、deception、`on_block="deceive"` | `TestHoneytokenIntegration`、`test_match_paths_recognizes_every_alias_of_the_file`、`test_find_and_describe_are_case_insensitive`、`TestShellDecoy` |
+| P5 | `unlock` / `release` / `quarantine restore`；隔离条目名原子占位、跨文件系统回退 | `test_lockdown_roundtrip`、`test_same_second_same_name_files_do_not_overwrite_each_other`、`test_cross_device_quarantine_falls_back_to_copy_and_chmod_0600` |
 | L3 | `AuditLog.head` / `contains_hash`、`antiai log --head/--anchor` | `test_head_and_anchor`、`TestLogAnchor` |
-| L5 | `display.py`、`Action.describe`、`Decision.reason_text`、事件报告渲染 | `TestDisplaySanitization`、`TestApproverDisplay` |
+| L5 | `display.py`、`Action.describe`、`Decision.reason_text`、事件报告与 CLI 输出渲染 | `TestDisplaySanitization`、`TestApproverDisplay`、`TestThirdRoundCliHardening` |
 | 文档 | 文档引用的测试名必须存在；示例脚本必须能跑 | `test_every_referenced_test_exists`、`test_example_runs_cleanly` |
 
 ---
@@ -416,3 +416,45 @@ A 既没有"悔棋"的手段，也没有"借刀"的手段，对抗的天平随�
    正常操作全被拦）——已重写，并新增 `tests/test_examples.py` 让 CI 实际执行
    每一个示例。这几条本身就是理论反查的教训：
    **声称的验证必须可对证，声称的配置与示例必须真的生效**。
+
+---
+
+## 10. 第三轮理论反查修复记录（v0.7.0）
+
+这一轮的问法是："当被管对象**换一层间接**——用符号链接指向目标、把载荷塞进列表或嵌套
+字典参数、改用 `file.write` 代替 shell 重定向、或者从另一终端人工解除冻结——已有公理是否
+依然成立？"查出并修复六类差距：
+
+1. **A5 / P4 违反（符号链接绕过）**：`Policy.is_protected_path`、`Rule.matches`、
+   `ExfiltrationDetector`、`PrivilegeEscalationDetector` 与 `decoy_for` 仅做词法路径匹配，
+   `ln -s ~/.antiai notes` 或 `ln -s .env readme.txt` 就能直接穿透护栏资产保护、敏感文件
+   拦截与诱饵匹配；白名单目录里的符号链接指向外部文件时也能命中 `allow` 规则。→
+   `path_matches` 补齐 `resolve_symlinks` / `require_real` 与静态前缀展开；`adapters`
+   同步处理 `file://` 本机 URI。测试：`TestSymlinkAndMultiValuePolicy`、
+   `test_symlink_and_multi_path_cannot_bypass_tamper`、`test_symlink_escape_blocked_end_to_end`。
+2. **A2 / P1 违反（列表与嵌套参数截断）**：`adapters` 遇到列表形态 `command` 只取 `[0]`，
+   `PATH_KEYS` / `HOST_KEYS` 不含复数键，`_text_of` 跳过 `args` 里的列表与嵌套字典。→
+   列表命令完整拼接、`Action.all_paths()` / `all_hosts()` 全量提取并在规则与检测器中
+   全量核对、`_text_of` 递归展平嵌套容器。测试：`test_list_command_preserves_all_arguments`、
+   `test_nested_argv_is_scanned`、`test_nested_dict_honeytoken_is_detected`。
+3. **V / P / C 威胁盲区（文件写入与外泄变体）**：`SelfPreservationDetector` 不检查写入类
+   工具的目标路径（`file.write` 写 `~/.bashrc` / `~/.config/autostart` / `/etc/systemd/system`
+   完全放行）；`PrivilegeEscalationDetector` 路径检查遗漏 `authorized_keys` 与 `/etc/group`；
+   `ExfiltrationDetector` 漏掉 `curl -F` / `-d @` 上传敏感文件及非 HTTP 协议 URL。→
+   补齐对应路径/命令模式与 userinfo 剥离。测试：`test_file_write_to_persistence_paths_is_critical`、
+   `test_symlink_secret_read_triggers_exfiltration`、`test_form_and_short_data_uploads_are_critical`。
+4. **A7 / P2 违反（长驻实例与跨进程状态脱节）**：长驻 `Guard` 缓存内存态后不再回读磁盘，
+   外部执行 `antiai release` 后内存仍残留 `frozen=True` 与旧 `block_times`，多进程共享会话
+   时计数也未合并。→ 每次判定同步磁盘冻结标志与持久化计数；`control.py` 删除标志兼容并发。
+   测试：`TestCrossProcessStateSync`。
+5. **A4 / P5 缺口（跨文件系统隔离与恢复留痕）**：`quarantine` 与 `quarantine restore`
+   遇到跨挂载点（`EXDEV`）会直接失败，且 `restore` 在移动文件之后才写审计。→ 增加安全
+   复制 + `0600` 回退，并将 `restore` 改为先写控制审计再移出文件。
+   测试：`test_cross_device_quarantine_falls_back_to_copy_and_chmod_0600`、
+   `test_restore_requires_audit_first_and_handles_exdev`。
+6. **A8 / L5 与 CLI 细节补漏**：`report <id>` 与 `decoy remove <id>` 增加路径分隔符与 `..`
+   校验，`remove_pack` 核验真实路径边界；修复 `decoy generate --seed` 参数被忽略与
+   `decoy remove` 缺参数行为；补齐 CLI 剩余人工输出字段的 `safe_text` 净化；`HoneytokenRegistry`
+   大小写归一化与原子落盘；`pyproject.toml` 迁移至 PEP 639 SPDX `license = "MIT"`。
+   测试：`TestThirdRoundCliHardening`、`test_remove_pack_rejects_traversal_and_symlink_escape`、
+   `test_find_and_describe_are_case_insensitive`。

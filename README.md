@@ -3,7 +3,7 @@
 [![CI](https://github.com/l1Ha/AntiAI/actions/workflows/ci.yml/badge.svg)](https://github.com/l1Ha/AntiAI/actions/workflows/ci.yml)
 ![Python](https://img.shields.io/badge/python-3.10%2B-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-349%20passing-brightgreen)
+![Tests](https://img.shields.io/badge/tests-386%20passing-brightgreen)
 
 **在 AI / 智能体与真实世界之间，加一层不可绕过的行为护栏——不止挡住，还要还击。**
 
@@ -461,7 +461,7 @@ ANTIAI 是**应用层行为护栏**，不是操作系统级沙箱的替代品。
 
 ```bash
 pip install -e ".[dev]"
-pytest                      # 349 个用例：策略 / 检测器 / 审计链与锚点 / 冻结封锁 / 反制 / 蜜罐 / 假情报 / 诱饵回放 / 展示层净化 / 理论符合性 / 文档一致性 / CLI / 演示
+pytest                      # 386 个用例：策略 / 检测器 / 审计链与锚点 / 冻结封锁 / 反制 / 蜜罐 / 假情报 / 诱饵回放 / 展示层净化 / 理论符合性 / 文档一致性 / CLI / 演示
 ruff check antiai tests examples   # 静态检查（CI 同款）
 mypy antiai/                       # 严格类型检查（CI 同款）
 ```

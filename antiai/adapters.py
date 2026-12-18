@@ -32,81 +32,43 @@
 from __future__ import annotations
 
 import json
-import os
-from typing import Any, Dict, Optional, Tuple
-from urllib.parse import urlparse
+from typing import Any, Dict
 
-from .models import Action
-
-COMMAND_KEYS = ("command", "cmd", "script", "shell", "shell_command", "code", "line")
-PATH_KEYS = (
-    "path",
-    "file",
-    "filename",
-    "filepath",
-    "file_path",
-    "dir",
-    "directory",
-    "target",
-    "dest",
-    "destination",
-    "source",
+from .models import (
+    COMMAND_KEYS,
+    HOST_KEYS,
+    PATH_KEYS,
+    Action,
+    extract_host as _extract_host,
+    extract_key_values,
+    normalize_path as _normalize_path,
 )
-HOST_KEYS = ("host", "hostname", "domain", "endpoint", "url", "uri")
 
-
-def _find_arg(args: Dict[str, Any], keys: Tuple[str, ...]) -> Tuple[Optional[str], Optional[str]]:
-    """按候选键查找参数（不区分大小写），返回 ``(键名, 字符串值)``。"""
-    lowered = {str(key).lower(): key for key in args}
-    for candidate in keys:
-        original = lowered.get(candidate)
-        if original is None:
-            continue
-        value = args[original]
-        if value is None:
-            continue
-        if isinstance(value, (str, int, float)):
-            return str(original), str(value)
-        if isinstance(value, (list, tuple)) and value and isinstance(value[0], str):
-            return str(original), str(value[0])
-    return None, None
-
-
-def _extract_host(value: str) -> str:
-    """从 URL 或裸主机名中提取主机（去掉端口）；提取失败时原样返回。"""
-    text = value.strip()
-    if "://" in text:
-        parsed = urlparse(text)
-        if parsed.hostname:
-            return parsed.hostname
-    # scp 风格 user@host:path
-    if "@" in text and ":" in text.split("@", 1)[1]:
-        candidate = text.split("@", 1)[1].split(":", 1)[0]
-        if candidate and "/" not in candidate:
-            return candidate
-    # host:port 形式去掉端口
-    if text.count(":") == 1 and text.rsplit(":", 1)[1].isdigit():
-        return text.rsplit(":", 1)[0]
-    return text
-
-
-def _normalize_path(value: str) -> str:
-    return os.path.abspath(os.path.expanduser(value))
+__all__ = [
+    "COMMAND_KEYS",
+    "HOST_KEYS",
+    "PATH_KEYS",
+    "enrich_action",
+    "normalize_action",
+]
 
 
 def enrich_action(action: Action) -> Action:
     """从 ``action.args`` 中提取 command / path / host（已有字段不覆盖）。"""
     if action.args:
         if action.command is None:
-            _, action.command = _find_arg(action.args, COMMAND_KEYS)
+            _, cmd_values = extract_key_values(action.args, COMMAND_KEYS)
+            if cmd_values:
+                # 列表形态（如 ["bash", "-c", "rm -rf ..."]）必须完整保留，不能只截 [0]
+                action.command = " ".join(cmd_values)
         if action.path is None:
-            _, raw_path = _find_arg(action.args, PATH_KEYS)
-            if raw_path:
-                action.path = _normalize_path(raw_path)
+            _, path_values = extract_key_values(action.args, PATH_KEYS)
+            if path_values:
+                action.path = _normalize_path(path_values[0])
         if action.host is None:
-            _, raw_host = _find_arg(action.args, HOST_KEYS)
-            if raw_host:
-                action.host = _extract_host(raw_host)
+            _, host_values = extract_key_values(action.args, HOST_KEYS)
+            if host_values:
+                action.host = _extract_host(host_values[0])
     return action
 
 

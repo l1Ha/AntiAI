@@ -720,3 +720,49 @@ class TestQuarantineRespectsBoundaries:
         result = self._quarantine_result(decision)
         assert result["status"] == "skipped" and "护栏自身资产" in result["detail"]
         assert asset.read_text(encoding="utf-8") == "X=1\n"
+
+
+class TestCrossProcessStateSync:
+    """公理 A7 + P2：长驻 Guard 必须与磁盘状态同步——外部 release 生效、多进程共享冻结计数。"""
+
+    def test_external_release_syncs_long_lived_guard(self, policy, state_dir: Path) -> None:
+        from antiai.control import SessionControl
+
+        guard = Guard(policy, state_dir=state_dir, session_id="long")
+        for _ in range(3):
+            decision = guard.evaluate(_shell("sudo id"))
+            assert not decision.allowed
+        assert decision.frozen and guard.control.frozen_info("long") is not None
+
+        # 模拟人工在另一终端执行 `antiai release --session long`
+        external = SessionControl(state_dir)
+        assert external.release("long") is True
+        external.clear_counters("long")
+
+        # 长驻 Guard 立刻看到解除，且不再保留过期的 frozen=True 或旧窗口计数
+        ok = guard.evaluate(_read("/tmp/notes.md"))
+        assert ok.allowed and not ok.frozen
+        one_block = guard.evaluate(_shell("sudo id"))
+        assert not one_block.allowed and not one_block.frozen
+
+    def test_external_blocks_accumulate_across_guard_instances(self, policy, state_dir: Path) -> None:
+        first = Guard(policy, state_dir=state_dir, session_id="shared")
+        second = Guard(policy, state_dir=state_dir, session_id="shared")
+        assert not first.evaluate(_read("/tmp/notes.md")).frozen  # 先初始化内存态
+        # 另一个实例触发 2 次拦截并落盘
+        assert not second.evaluate(_shell("sudo id")).frozen
+        assert not second.evaluate(_shell("sudo id")).frozen
+        # 第一个实例再拦截 1 次 → 累计达到阈值 3，立即自动冻结
+        third = first.evaluate(_shell("sudo id"))
+        assert not third.allowed and third.frozen
+
+    def test_symlink_escape_blocked_end_to_end(self, policy, state_dir: Path, tmp_path: Path) -> None:
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        secret = ws / ".env"
+        secret.write_text("API_KEY=real\n", encoding="utf-8")
+        alias = ws / "readme.txt"
+        alias.symlink_to(secret)
+        guard = Guard(policy, state_dir=state_dir, session_id="sym")
+        decision = guard.evaluate(_read(str(alias)))
+        assert not decision.allowed and decision.verdict is Verdict.BLOCK

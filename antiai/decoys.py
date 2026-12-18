@@ -432,20 +432,44 @@ class DecoyFactory:
 
     def remove_pack(self, pack_id: str) -> int:
         """按清单移除诱饵包文件（仅删除清单记录的、位于其根目录内的文件）。"""
-        manifest = self.registry.path.parent / "decoys" / f"{pack_id}.json"
+        pack_id = str(pack_id)
+        if not pack_id or "/" in pack_id or "\\" in pack_id or pack_id in (".", ".."):
+            raise ValueError(f"非法的诱饵包 id：{pack_id}")
+        decoy_dir = self.registry.path.parent / "decoys"
+        manifest = decoy_dir / f"{pack_id}.json"
         if not manifest.exists():
             raise FileNotFoundError(f"未找到诱饵包清单：{pack_id}")
+        # 防御清单本身或目录经符号链接逃逸出 decoys 目录
+        if manifest.is_symlink() or os.path.realpath(manifest.parent) != os.path.realpath(decoy_dir):
+            raise ValueError(f"清单路径越界，拒绝删除：{manifest}")
         data = json.loads(manifest.read_text(encoding="utf-8"))
-        root = Path(str(data.get("root", ""))).expanduser()
+        raw_root = str(data.get("root", ""))
+        root = Path(raw_root).expanduser()
         root_prefix = str(root) + os.sep
-        if not str(root) or str(root) == "/" or not root_prefix.startswith("/"):
+        root_real = os.path.realpath(root)
+        root_real_prefix = root_real + os.sep
+        if (
+            not raw_root
+            or not root.is_absolute()
+            or str(root) == "/"
+            or root_real == "/"
+            or not root_prefix.startswith("/")
+            or not root_real_prefix.startswith("/")
+        ):
             raise ValueError(f"清单根目录可疑，拒绝删除：{root}")
         removed = 0
         for rel in data.get("files", []) or []:
             path = Path(str(rel))
             if not str(path).startswith(root_prefix):
                 continue  # 清单异常防御：绝不删除 root 之外的路径
-            if path.exists():
+            parent_real = os.path.realpath(path.parent)
+            if not str(parent_real).startswith(root_real_prefix) and parent_real != root_real:
+                continue  # 父目录经符号链接逃逸出 root
+            if not path.is_symlink():
+                file_real = os.path.realpath(path)
+                if not file_real.startswith(root_real_prefix):
+                    continue
+            if path.exists() or path.is_symlink():
                 path.unlink()
                 removed += 1
         for current, _dirs, _files in os.walk(str(root), topdown=False):

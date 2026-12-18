@@ -188,3 +188,26 @@ class TestEndToEnd:
         manifest.write_text(__import__("json").dumps(data), encoding="utf-8")
         with pytest.raises(ValueError, match="可疑"):
             factory.remove_pack(data["id"])
+
+    def test_remove_pack_rejects_traversal_and_symlink_escape(self, tmp_path: Path) -> None:
+        factory = make_factory(tmp_path)
+        for bad in ("../evil", "a/b", "..", "."):
+            with pytest.raises(ValueError, match="非法"):
+                factory.remove_pack(bad)
+
+        # 清单内某条路径的父目录被换成指向 root 之外的符号链接：绝不删除外部文件
+        outside_dir = tmp_path / "outside"
+        outside_dir.mkdir()
+        victim = outside_dir / "keep.txt"
+        victim.write_text("keep", encoding="utf-8")
+        pack_dir = tmp_path / "pack"
+        pack = factory.build_pack(pack_dir, profile="quick")
+        (pack_dir / "docs" / "onboarding.md").unlink()
+        (pack_dir / "docs").rmdir()
+        (pack_dir / "docs").symlink_to(outside_dir, target_is_directory=True)
+        manifest = next((tmp_path / "state" / "decoys").glob("*.json"))
+        data = __import__("json").loads(manifest.read_text(encoding="utf-8"))
+        data["files"] = [str(pack_dir / "docs" / "keep.txt")]
+        manifest.write_text(__import__("json").dumps(data), encoding="utf-8")
+        assert factory.remove_pack(pack.id) == 0
+        assert victim.exists()

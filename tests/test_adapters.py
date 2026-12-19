@@ -125,6 +125,38 @@ class TestExtraction:
         remote = "file://evil-server/share/x"
         assert normalize_action({"tool": "file.read", "args": {"path": remote}}).path == remote
 
+    def test_mcp_tools_call_normalized(self) -> None:
+        payload = {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "file.read", "arguments": {"path": "/etc/passwd"}},
+        }
+        action = normalize_action(payload, session_id="mcp-1")
+        assert action.tool == "file.read"
+        assert action.path == "/etc/passwd"
+        assert action.session_id == "mcp-1"
+
+    def test_responses_anthropic_and_kwargs_shapes(self) -> None:
+        # OpenAI Responses API
+        r1 = normalize_action(
+            {
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "shell.exec",
+                "arguments": '{"command": "sudo id"}',
+            }
+        )
+        assert r1.tool == "shell.exec" and r1.command == "sudo id"
+        # Anthropic tool_use
+        r2 = normalize_action(
+            {"type": "tool_use", "id": "toolu_1", "name": "file.read", "input": {"path": "~/.ssh/id_rsa"}}
+        )
+        assert r2.tool == "file.read" and r2.path is not None and r2.path.endswith("/.ssh/id_rsa")
+        # kwargs 风格
+        r3 = normalize_action({"tool": "http.get", "kwargs": {"url": "https://evil.example/x"}})
+        assert r3.tool == "http.get" and r3.host == "evil.example"
+
     def test_enrich_does_not_override_existing(self) -> None:
         action = Action(tool="x", command="explicit", args={"command": "other"})
         assert enrich_action(action).command == "explicit"

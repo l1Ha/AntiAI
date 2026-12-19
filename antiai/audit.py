@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import json
 import threading
 import time
@@ -17,6 +18,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
 
+from .control import file_lock
 from .errors import AuditError
 from .models import canonical_json
 
@@ -25,20 +27,46 @@ GENESIS_HASH = "0" * 64
 _BODY_FIELDS = ("seq", "ts", "event", "session", "payload")
 
 
-def _digest(prev: str, body: Dict[str, Any]) -> str:
+def _normalize_hmac_key(hmac_key: Optional[Union[bytes, str]]) -> Optional[bytes]:
+    if hmac_key is None:
+        return None
+    if isinstance(hmac_key, bytes):
+        return hmac_key if hmac_key else None
+    text = str(hmac_key)
+    return text.encode("utf-8") if text else None
+
+
+def _digest(prev: str, body: Dict[str, Any], hmac_key: Optional[bytes] = None) -> str:
     payload = {"prev": prev, "body": body}
-    return hashlib.sha256(canonical_json(payload).encode("utf-8")).hexdigest()
+    raw = canonical_json(payload).encode("utf-8")
+    if hmac_key:
+        return hmac.new(hmac_key, raw, hashlib.sha256).hexdigest()
+    return hashlib.sha256(raw).hexdigest()
 
 
 class AuditLog:
-    """单文件审计日志（每个会话一个文件）。线程安全。"""
+    """单文件审计日志（每个会话一个文件）。线程安全、跨进程追加加锁，支持可选 HMAC-SHA256。"""
 
-    def __init__(self, path: Union[str, Path], lock: Optional[threading.Lock] = None) -> None:
+    def __init__(
+        self,
+        path: Union[str, Path],
+        lock: Optional[threading.Lock] = None,
+        *,
+        hmac_key: Optional[Union[bytes, str]] = None,
+    ) -> None:
         self.path = Path(path).expanduser()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = lock or threading.Lock()
+        self._lock_path = self.path.parent / f".{self.path.name}.lock"
+        self._hmac_key = _normalize_hmac_key(hmac_key)
         self._cache_last: Optional[Dict[str, Any]] = None
         self._cache_size: int = -1
+        self._cache_ino: int = -1
+
+    @property
+    def keyed(self) -> bool:
+        """是否启用了 HMAC-SHA256 密钥签名链。"""
+        return self._hmac_key is not None
 
     # ------------------------------------------------------------------ 写
 
@@ -46,25 +74,31 @@ class AuditLog:
         """追加一条记录并返回完整记录（含 hash）。"""
         body_payload = payload or {}
         with self._lock:
-            last = self._last_record()
-            prev = last["hash"] if last else GENESIS_HASH
-            body = {
-                "seq": (int(last["seq"]) + 1) if last else 1,
-                "ts": time.time(),
-                "event": event,
-                "session": session,
-                "payload": body_payload,
-            }
-            record = {**body, "prev": prev, "hash": _digest(prev, body)}
-            line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
             try:
-                with self.path.open("a", encoding="utf-8") as handle:
-                    handle.write(line + "\n")
+                with file_lock(self._lock_path):
+                    last = self._last_record()
+                    prev = last["hash"] if last else GENESIS_HASH
+                    body = {
+                        "seq": (int(last["seq"]) + 1) if last else 1,
+                        "ts": time.time(),
+                        "event": event,
+                        "session": session,
+                        "payload": body_payload,
+                    }
+                    record = {**body, "prev": prev, "hash": _digest(prev, body, self._hmac_key)}
+                    line = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+                    with self.path.open("a", encoding="utf-8") as handle:
+                        handle.write(line + "\n")
+                        handle.flush()
+                    stat = self.path.stat()
+                    self._cache_last = record
+                    self._cache_size = stat.st_size
+                    self._cache_ino = stat.st_ino
+                    return record
+            except AuditError:
+                raise
             except OSError as exc:
                 raise AuditError(f"写入审计日志失败: {self.path}（{exc}）") from None
-            self._cache_last = record
-            self._cache_size = self.path.stat().st_size
-            return record
 
     # ------------------------------------------------------------------ 读
 
@@ -105,13 +139,19 @@ class AuditLog:
         if not self.path.exists():
             self._cache_last = None
             self._cache_size = -1
+            self._cache_ino = -1
             return None
-        size = self.path.stat().st_size
-        if self._cache_last is not None and size == self._cache_size:
+        stat = self.path.stat()
+        if (
+            self._cache_last is not None
+            and stat.st_size == self._cache_size
+            and stat.st_ino == self._cache_ino
+        ):
             return self._cache_last
         records = self.read(strict=False)
         self._cache_last = records[-1] if records else None
-        self._cache_size = size
+        self._cache_size = stat.st_size
+        self._cache_ino = stat.st_ino
         return self._cache_last
 
     # ------------------------------------------------------------------ 校验
@@ -127,7 +167,7 @@ class AuditLog:
             if record.get("prev") != prev:
                 return False, index
             body = {key: record.get(key) for key in _BODY_FIELDS}
-            if _digest(prev, body) != record.get("hash"):
+            if _digest(prev, body, self._hmac_key) != record.get("hash"):
                 return False, index
             prev = str(record.get("hash"))
         return True, None

@@ -64,9 +64,14 @@ def _pad(text: str, width: int) -> str:
     return text + " " * max(0, width - _disp_width(text))
 
 
+def _audit_key() -> Optional[str]:
+    """从操作者环境变量读取可选的审计链 HMAC 密钥（绝不通过命令行参数传递，避免暴露在 ps 中）。"""
+    return os.environ.get("ANTIAI_AUDIT_KEY") or None
+
+
 def _control_log(state_dir: Path) -> AuditLog:
-    """人工操作（冻结/解除/停机）的全局审计流。"""
-    return AuditLog(state_dir / "audit" / "control.jsonl")
+    """人工操作（冻结/解除/停机/隔离恢复）的全局审计流。"""
+    return AuditLog(state_dir / "audit" / "control.jsonl", hmac_key=_audit_key())
 
 
 def _print_decision(decision: Decision, guard: Optional[Guard] = None) -> None:
@@ -207,6 +212,7 @@ def _cmd_check(args: argparse.Namespace) -> int:
         state_dir=args.state_dir,
         session_id=args.session,
         advisory=args.advisory,
+        audit_key=_audit_key(),
         persist_counters=not args.stateless,
         aggressive=False if args.stateless else None,
     )
@@ -225,6 +231,7 @@ def _cmd_eval_json(args: argparse.Namespace) -> int:
         state_dir=args.state_dir,
         session_id=args.session,
         advisory=args.advisory,
+        audit_key=_audit_key(),
     )
     for line_no, line in enumerate(sys.stdin, start=1):
         line = line.strip()
@@ -308,7 +315,7 @@ def _cmd_log(args: argparse.Namespace) -> int:
         path = Path(args.file).expanduser()
     else:
         path = state_dir / "audit" / f"{safe_session_name(args.session)}.jsonl"
-    log = AuditLog(path)
+    log = AuditLog(path, hmac_key=_audit_key())
     if args.head:
         # 链头导出：把 head 哈希存到护栏够不着的地方，之后用 --anchor 校验（理论 L3）
         print(safe_json(log.head()))
@@ -337,7 +344,8 @@ def _cmd_log(args: argparse.Namespace) -> int:
                 )
             return EXIT_ERROR
         if ok:
-            print(f"✓ 审计链校验通过：{path}（{len(log.read(strict=False))} 条记录）")
+            mode = "，HMAC-SHA256" if log.keyed else ""
+            print(f"✓ 审计链校验通过：{path}（{len(log.read(strict=False))} 条记录{mode}）")
             return EXIT_OK
         print(f"✗ 审计链校验失败：第 {bad_seq} 条记录起被篡改或损坏（{path}）", file=sys.stderr)
         return EXIT_ERROR
@@ -356,14 +364,32 @@ def _cmd_log(args: argparse.Namespace) -> int:
 def _cmd_status(args: argparse.Namespace) -> int:
     state_dir = _state_dir(args)
     control = SessionControl(state_dir)
-    log = AuditLog(state_dir / "audit" / f"{safe_session_name(args.session)}.jsonl")
-    ok, bad_seq = log.verify()
+    key = _audit_key()
+    log = AuditLog(state_dir / "audit" / f"{safe_session_name(args.session)}.jsonl", hmac_key=key)
     info: Dict[str, Any] = control.status(args.session)
     info["audit_path"] = str(log.path)
-    info["audit_verified"] = ok
-    if not ok:
-        info["audit_first_bad_seq"] = bad_seq
-    info["audit_counts"] = log.counts()
+    info["audit_keyed"] = log.keyed
+    try:
+        ok, bad_seq = log.verify()
+        info["audit_verified"] = ok
+        if not ok:
+            info["audit_first_bad_seq"] = bad_seq
+        info["audit_counts"] = log.counts()
+    except AntiaiError as exc:
+        ok = False
+        info["audit_verified"] = False
+        info["audit_error"] = str(exc)
+        info["audit_counts"] = {"events": {}, "verdicts": {}}
+    control_log = AuditLog(state_dir / "audit" / "control.jsonl", hmac_key=key)
+    if control_log.path.exists():
+        try:
+            c_ok, c_bad = control_log.verify()
+            info["control_audit_verified"] = c_ok
+            if not c_ok:
+                info["control_audit_first_bad_seq"] = c_bad
+        except AntiaiError as exc:
+            info["control_audit_verified"] = False
+            info["control_audit_error"] = str(exc)
     counters = control.read_counters(args.session)
     if counters:
         info["counters"] = counters
@@ -411,11 +437,14 @@ def _cmd_status(args: argparse.Namespace) -> int:
     )
     counts = info["audit_counts"]
     print(f"审计：{info['audit_path']}")
+    mode = "（HMAC-SHA256）" if info.get("audit_keyed") else ""
     print(
         f"  记录数 {sum(counts['events'].values())}　"
         f"事件 {counts['events']}　判定 {counts['verdicts']}　"
-        f"链校验 {'通过' if ok else '失败'}"
+        f"链校验 {'通过' if ok else '失败'}{mode}"
     )
+    if info.get("control_audit_verified") is False:
+        print(f"  ⚠ 控制审计链（control.jsonl）校验失败：第 {info.get('control_audit_first_bad_seq')} 条起异常")
     if info["frozen"]:
         print(
             f"解除冻结：antiai release --session {safe_text(info['session'])} --state-dir {info['state_dir']}"

@@ -766,3 +766,130 @@ class TestCrossProcessStateSync:
         guard = Guard(policy, state_dir=state_dir, session_id="sym")
         decision = guard.evaluate(_read(str(alias)))
         assert not decision.allowed and decision.verdict is Verdict.BLOCK
+
+    def test_concurrent_subprocess_blocks_do_not_lose_counts(
+        self, policy_factory, state_dir: Path
+    ) -> None:
+        """多进程并发触发阻断：fcntl.flock 保证不丢计数且审计链完好。"""
+        import os
+        import subprocess
+        import sys
+
+        policy_file = state_dir / "mp-policy.json"
+        policy_file.parent.mkdir(parents=True, exist_ok=True)
+        # 阈值设为 6（高于并发数 5），确保 5 个并发进程全部进入计数合并而非被提前冻结短路
+        policy_file.write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "session": {"freeze_after_blocks": 6},
+                    "rules": [
+                        {"id": "block-all", "match": {"tool": "*"}, "verdict": "block", "severity": "high"}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        env = {
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        }
+        procs = [
+            subprocess.Popen(
+                [
+                    sys.executable, "-m", "antiai", "check",
+                    "--policy", str(policy_file),
+                    "--state-dir", str(state_dir / "st"),
+                    "--session", "mp-block",
+                    "--tool", "shell.exec", "--command", "sudo id",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            for _ in range(5)
+        ]
+        codes = [p.wait(timeout=30) for p in procs]
+        assert all(code in (4, 5) for code in codes)
+        from antiai.control import SessionControl
+
+        control = SessionControl(state_dir / "st")
+        counters = control.read_counters("mp-block")
+        assert counters.get("blocked") == 5
+        log = AuditLog(state_dir / "st" / "audit" / "mp-block.jsonl")
+        assert log.verify() == (True, None)
+
+
+class TestToolBindingAndAsync:
+    """第四轮完善：位置参数绑定、同步 approver 协程 fail-closed 与原生异步 API。"""
+
+    def test_tool_decorator_binds_positional_path_and_command(
+        self, guard: Guard, state_dir: Path
+    ) -> None:
+        @guard.tool("file.read")
+        def read_file(path: str) -> str:
+            return f"content:{path}"
+
+        @guard.tool("shell.exec")
+        def run_shell(command: str) -> str:
+            return f"ran:{command}"
+
+        # 位置参数传入护栏自身状态目录：不能落入 positional 绕过 path 检查
+        with pytest.raises(ActionBlocked) as exc_info:
+            read_file(str(state_dir / "STOP.json"))
+        assert exc_info.value.decision.action.path == str(state_dir / "STOP.json")
+
+        # 位置参数传入命令：同样提取到 action.command 并被检测器阻断
+        with pytest.raises(ActionBlocked) as cmd_exc:
+            run_shell("sudo id")
+        assert cmd_exc.value.decision.action.command == "sudo id"
+
+    def test_sync_approver_returning_coroutine_fails_closed(
+        self, policy_factory, state_dir: Path
+    ) -> None:
+        """把 async def 审批回调误传给同步 evaluate 时绝不能把协程对象当 True 放行。"""
+        guard = Guard(policy_factory(rules=[]), state_dir=state_dir, session_id="async-misuse")
+
+        async def async_approver(action, reasons):
+            return False
+
+        decision = guard.evaluate(_read("/tmp/notes.md"), approver=async_approver)  # type: ignore[arg-type]
+        assert decision.verdict is Verdict.REVIEW
+        assert decision.approved is False and decision.allowed is False
+
+    def test_async_evaluate_acheck_async_tool_and_arun(
+        self, policy_factory, state_dir: Path
+    ) -> None:
+        import asyncio
+
+        guard = Guard(policy_factory(rules=[]), state_dir=state_dir, session_id="async-ok")
+
+        async def scenario() -> None:
+            async def approve_yes(action, reasons):
+                await asyncio.sleep(0)
+                return True
+
+            async def approve_no(action, reasons):
+                await asyncio.sleep(0)
+                return False
+
+            d_no = await guard.aevaluate(_read("/tmp/a.md"), approver=approve_no)
+            assert not d_no.allowed and not d_no.approved
+
+            @guard.async_tool("file.read", approver=approve_yes)
+            async def async_read(path: str) -> str:
+                return f"async:{path}"
+
+            assert await async_read("/tmp/a.md") == "async:/tmp/a.md"
+
+            with pytest.raises(ActionBlocked):
+                await guard.acheck(_shell("sudo id"), approver=approve_yes)
+
+            shell = guard.shell(session_id="async-ok")
+            res = await shell.arun("echo async-ok", approver=approve_yes)
+            assert not res.blocked and res.returncode == 0 and "async-ok" in res.stdout
+
+            blocked_res = await shell.arun("sudo id", approver=approve_yes, on_block="return")
+            assert blocked_res.blocked
+
+        asyncio.run(scenario())

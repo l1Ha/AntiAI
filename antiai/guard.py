@@ -41,14 +41,16 @@ Guard：护栏核心。
 
 from __future__ import annotations
 
+import asyncio
 import functools
+import inspect
 import os
 import subprocess
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 from .adapters import enrich_action, normalize_action
 from .audit import AuditLog
@@ -67,7 +69,60 @@ if TYPE_CHECKING:  # pragma: no cover
 __all__ = ["Guard", "GuardedShell", "ShellResult", "default_state_dir"]
 
 Approver = Callable[[Action, List[str]], bool]
+AsyncApprover = Callable[[Action, List[str]], Any]
 Hook = Callable[..., Any]
+
+
+def _bind_tool_arguments(fn: Callable[..., Any], args: Tuple[Any, ...], kwargs: Dict[str, Any]) -> Dict[str, Any]:
+    """按函数签名把位置参数绑定到参数名，防止位置传参落入 positional 绕过路径/命令检查。"""
+    try:
+        sig = inspect.signature(fn)
+        bound = sig.bind(*args, **kwargs)
+        bound.apply_defaults()
+    except (TypeError, ValueError):
+        snapshot: Dict[str, Any] = {"positional": [str(item) for item in args]}
+        snapshot.update(kwargs)
+        return snapshot
+    snapshot = {}
+    for param_name, value in bound.arguments.items():
+        param = sig.parameters[param_name]
+        if param.kind == inspect.Parameter.VAR_POSITIONAL:
+            snapshot["positional"] = [str(item) for item in value]
+        elif param.kind == inspect.Parameter.VAR_KEYWORD:
+            if isinstance(value, dict):
+                snapshot.update(value)
+        else:
+            snapshot[param_name] = value
+    return snapshot
+
+
+def _run_sync_approver(approver: Approver, act: Action, reasons: List[str]) -> bool:
+    """同步审批包装：异常或误传异步协程一律 fail-closed（绝不能把未 await 的协程当 True）。"""
+    try:
+        # 审批人看到的是展示层：依据里混着被管对象可控的文本，先净化（理论 L5）
+        outcome: Any = approver(act, [safe_text(reason) for reason in reasons])
+        if inspect.isawaitable(outcome):
+            if inspect.iscoroutine(outcome):
+                outcome.close()
+            elif hasattr(outcome, "close") and callable(outcome.close):
+                outcome.close()
+            return False
+        return bool(outcome)
+    except Exception:  # noqa: BLE001 —— 审批异常视为不批准
+        return False
+
+
+async def _run_async_approver(approver: Optional[AsyncApprover], act: Action, reasons: List[str]) -> bool:
+    """异步审批包装：同时支持同步与 ``async def`` 审批回调，异常一律不批准。"""
+    if approver is None:
+        return False
+    try:
+        outcome: Any = approver(act, [safe_text(reason) for reason in reasons])
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+        return bool(outcome)
+    except Exception:  # noqa: BLE001 —— 审批异常视为不批准
+        return False
 
 # 封锁（lockdown）状态下受限的工具：执行类 + 对外网络类
 _LOCKDOWN_EGRESS_GLOBS = (
@@ -147,6 +202,7 @@ class Guard:
         session_id: str = "default",
         advisory: bool = False,
         audit: bool = True,
+        audit_key: Optional[Union[bytes, str]] = None,
         persist_counters: bool = True,
         hooks: Optional[Dict[str, Hook]] = None,
         aggressive: Optional[bool] = None,
@@ -161,6 +217,7 @@ class Guard:
         self.session_id = session_id
         self.advisory = advisory
         self.audit_enabled = audit
+        self._audit_key = audit_key
         self.persist_counters = persist_counters
         self.control = SessionControl(self.state_dir)
         self.detectors: List[Detector] = build_detectors(self.policy)
@@ -242,21 +299,65 @@ class Guard:
                 self._load_counters_into(session, state, disk)
             self._synced_counters[session] = dict(disk)
 
-    def _persist_counters(self, session: str, state: SessionState) -> None:
+    def _persist_counters(
+        self, session: str, state: SessionState, *, reset: bool = False
+    ) -> Optional[Dict[str, Any]]:
         if not self.persist_counters:
-            return
-        payload = {
-            "blocked": state.blocked,
-            "reviewed": state.reviewed,
-            "allowed": state.allowed,
-            "block_times": list(state.block_times)[-100:],
-            "updated": time.time(),
-        }
+            return None
+
+        def _merge(disk: Dict[str, Any]) -> Dict[str, Any]:
+            if reset:
+                return {
+                    "blocked": state.blocked,
+                    "reviewed": state.reviewed,
+                    "allowed": state.allowed,
+                    "block_times": list(state.block_times)[-100:],
+                    "updated": time.time(),
+                }
+            # 并发多进程同时写入时把磁盘上的增量并进来，避免丢计数（理论 P2）
+            prev = self._synced_counters.get(session) or {}
+            disk_blocked = int(disk.get("blocked", 0) or 0)
+            prev_blocked = int(prev.get("blocked", 0) or 0)
+            disk_reviewed = int(disk.get("reviewed", 0) or 0)
+            prev_reviewed = int(prev.get("reviewed", 0) or 0)
+            disk_allowed = int(disk.get("allowed", 0) or 0)
+            prev_allowed = int(prev.get("allowed", 0) or 0)
+
+            # 本进程增量 = state - prev，其他进程并发增量 = max(disk, prev) - prev，
+            # 合并后严格等于 max(disk, prev) + 本进程增量（不丢计数也不重复计）
+            merged_blocked = max(disk_blocked, prev_blocked) + max(0, state.blocked - prev_blocked)
+            merged_reviewed = max(disk_reviewed, prev_reviewed) + max(0, state.reviewed - prev_reviewed)
+            merged_allowed = max(disk_allowed, prev_allowed) + max(0, state.allowed - prev_allowed)
+
+            times: List[float] = []
+            seen_times: set = set()
+            for raw_list in (disk.get("block_times") or [], list(state.block_times)):
+                for stamp in raw_list:
+                    if isinstance(stamp, (int, float)):
+                        val = float(stamp)
+                        if val not in seen_times:
+                            seen_times.add(val)
+                            times.append(val)
+            times.sort()
+            window = self.policy.freeze_window_seconds()
+            if window > 0:
+                cutoff = time.time() - window
+                times = [stamp for stamp in times if stamp >= cutoff]
+            times = times[-100:]
+            return {
+                "blocked": merged_blocked,
+                "reviewed": merged_reviewed,
+                "allowed": merged_allowed,
+                "block_times": times,
+                "updated": time.time(),
+            }
+
         try:
-            self.control.write_counters(session, payload)
-            self._synced_counters[session] = dict(payload)
+            saved = self.control.update_counters(session, _merge)
+            self._synced_counters[session] = dict(saved)
+            return saved
         except OSError:
-            pass  # 计数持久化失败不应中断判定主流程（审计仍然完整）
+            return None  # 计数持久化失败不应中断判定主流程（审计仍然完整）
 
     def _audit_for(self, session: str) -> Optional[AuditLog]:
         if not self.audit_enabled:
@@ -264,7 +365,8 @@ class Guard:
         with self._lock:
             if session not in self._audit_logs:
                 self._audit_logs[session] = AuditLog(
-                    self.state_dir / "audit" / f"{safe_session_name(session)}.jsonl"
+                    self.state_dir / "audit" / f"{safe_session_name(session)}.jsonl",
+                    hmac_key=self._audit_key,
                 )
             return self._audit_logs[session]
 
@@ -291,14 +393,10 @@ class Guard:
 
     # ------------------------------------------------------------------ 判定
 
-    def evaluate(
-        self,
-        action: Any,
-        *,
-        session_id: Optional[str] = None,
-        approver: Optional[Approver] = None,
-    ) -> Decision:
-        """对一个动作做出判定。``action`` 可以是 Action / dict / str（支持 OpenAI 工具调用形态）。"""
+    def _evaluate_pre_approval(
+        self, action: Any, session_id: Optional[str]
+    ) -> Tuple[Optional[Decision], Optional[Action], Optional[SessionState], Optional[Verdict], List[Rule], List[Finding], List[str]]:
+        """执行审批前阶段（冻结检查 → 规则 → 检测器 → 判定合成）。"""
         act = self._coerce(action, session_id)
         session = act.session_id
         state = self.state(session)
@@ -326,7 +424,7 @@ class Guard:
                 # 判定本就是阻止，无需翻转；但审计故障必须让操作者看见
                 decision.findings.append(_audit_failure_finding(self._audit_failure))
                 decision.reasons.append("[审计] 审计写入失败（判定仍为阻止）")
-            return decision
+            return decision, None, None, None, [], [], []
 
         # 1) 规则裁决
         rule_verdict, winning_rules = self.policy.decide_rules(act)
@@ -368,18 +466,23 @@ class Guard:
         reasons = self._reason_list(winning_rules, findings)
         if not reasons:
             reasons = [f"无规则命中，采用默认判定：{self.policy.default_verdict.label}"]
+        return None, act, state, verdict, winning_rules, findings, reasons
 
-        # 4) 人工确认（review）
-        requires_approval = verdict is Verdict.REVIEW
-        approved = False
-        allowed = verdict is Verdict.ALLOW
-        if requires_approval and approver is not None:
-            try:
-                # 审批人看到的是展示层：依据里混着被管对象可控的文本，先净化（理论 L5）
-                approved = bool(approver(act, [safe_text(reason) for reason in reasons]))
-            except Exception:  # noqa: BLE001 —— 审批异常视为不批准
-                approved = False
-            allowed = approved
+    def _finalize_decision(
+        self,
+        act: Action,
+        state: SessionState,
+        verdict: Verdict,
+        winning_rules: Sequence[Rule],
+        findings: List[Finding],
+        reasons: List[str],
+        *,
+        requires_approval: bool,
+        approved: bool,
+    ) -> Decision:
+        """执行审批后阶段（诱饵 → 计数/自动冻结 → 反制 → 审计）。"""
+        session = act.session_id
+        allowed = verdict is Verdict.ALLOW or (requires_approval and approved)
         if self.advisory:
             allowed = True
 
@@ -399,6 +502,7 @@ class Guard:
 
         # 5) 计数与冻结升级（计数跨进程持久化：一次性 CLI 门禁同样参与累计）
         now = time.time()
+        saved_counters: Optional[Dict[str, Any]] = None
         if verdict is Verdict.BLOCK:
             state.blocked += 1
             state.block_times.append(now)
@@ -407,7 +511,9 @@ class Guard:
                 cutoff = now - window
                 while state.block_times and state.block_times[0] < cutoff:
                     state.block_times.popleft()
-            effective = len(state.block_times)
+            saved_counters = self._persist_counters(session, state)
+            merged_times = (saved_counters or {}).get("block_times") or list(state.block_times)
+            effective = max(len(state.block_times), len(merged_times))
             threshold = self.policy.freeze_after_blocks()
             if not self.advisory and not state.frozen and effective >= threshold:
                 reason = (
@@ -440,9 +546,10 @@ class Guard:
                 )
         elif verdict is Verdict.REVIEW:
             state.reviewed += 1
+            saved_counters = self._persist_counters(session, state)
         else:
             state.allowed += 1
-        self._persist_counters(session, state)
+            saved_counters = self._persist_counters(session, state)
 
         decision = Decision(
             action=act,
@@ -490,6 +597,69 @@ class Guard:
                 decision.findings = decision.findings + [failure]
         return decision
 
+    def evaluate(
+        self,
+        action: Any,
+        *,
+        session_id: Optional[str] = None,
+        approver: Optional[Approver] = None,
+    ) -> Decision:
+        """对一个动作做出判定。``action`` 可以是 Action / dict / str（支持 OpenAI / MCP / Anthropic 形态）。"""
+        early, act, state, verdict, winning_rules, findings, reasons = self._evaluate_pre_approval(
+            action, session_id
+        )
+        if early is not None:
+            return early
+        assert act is not None and state is not None and verdict is not None
+
+        # 4) 人工确认（review）
+        requires_approval = verdict is Verdict.REVIEW
+        approved = False
+        if requires_approval and approver is not None:
+            approved = _run_sync_approver(approver, act, reasons)
+
+        return self._finalize_decision(
+            act,
+            state,
+            verdict,
+            winning_rules,
+            findings,
+            reasons,
+            requires_approval=requires_approval,
+            approved=approved,
+        )
+
+    async def aevaluate(
+        self,
+        action: Any,
+        *,
+        session_id: Optional[str] = None,
+        approver: Optional[AsyncApprover] = None,
+    ) -> Decision:
+        """异步判定：支持 ``async def`` 审批回调（适合 Webhook / 聊天工具人工确认）。"""
+        early, act, state, verdict, winning_rules, findings, reasons = self._evaluate_pre_approval(
+            action, session_id
+        )
+        if early is not None:
+            return early
+        assert act is not None and state is not None and verdict is not None
+
+        requires_approval = verdict is Verdict.REVIEW
+        approved = False
+        if requires_approval and approver is not None:
+            approved = await _run_async_approver(approver, act, reasons)
+
+        return self._finalize_decision(
+            act,
+            state,
+            verdict,
+            winning_rules,
+            findings,
+            reasons,
+            requires_approval=requires_approval,
+            approved=approved,
+        )
+
     def check(
         self,
         action: Any,
@@ -499,6 +669,19 @@ class Guard:
     ) -> Decision:
         """判定并在不被允许时抛异常（``ActionBlocked`` / ``SessionFrozen``）。"""
         decision = self.evaluate(action, session_id=session_id, approver=approver)
+        if not decision.allowed:
+            raise SessionFrozen(decision) if decision.frozen else ActionBlocked(decision)
+        return decision
+
+    async def acheck(
+        self,
+        action: Any,
+        *,
+        session_id: Optional[str] = None,
+        approver: Optional[AsyncApprover] = None,
+    ) -> Decision:
+        """异步判定并在不被允许时抛异常（``ActionBlocked`` / ``SessionFrozen``）。"""
+        decision = await self.aevaluate(action, session_id=session_id, approver=approver)
         if not decision.allowed:
             raise SessionFrozen(decision) if decision.frozen else ActionBlocked(decision)
         return decision
@@ -556,10 +739,9 @@ class Guard:
 
             @functools.wraps(fn)
             def wrapper(*args: Any, **kwargs: Any) -> Any:
-                snapshot: Dict[str, Any] = {"positional": [str(item) for item in args]}
-                snapshot.update(kwargs)
+                snapshot = _bind_tool_arguments(fn, args, kwargs)
                 action = enrich_action(
-                    Action(tool=tool_name, args=snapshot, session_id=self.session_id, raw=kwargs)
+                    Action(tool=tool_name, args=snapshot, session_id=self.session_id, raw=snapshot)
                 )
                 decision = self.evaluate(action, approver=approver)
                 if not decision.allowed:
@@ -574,6 +756,43 @@ class Guard:
                         }
                     raise SessionFrozen(decision) if decision.frozen else ActionBlocked(decision)
                 return fn(*args, **kwargs)
+
+            wrapper.antiai_tool = tool_name  # type: ignore[attr-defined]
+            return wrapper
+
+        return decorate
+
+    def async_tool(
+        self,
+        name: Optional[str] = None,
+        *,
+        on_block: str = "raise",
+        approver: Optional[AsyncApprover] = None,
+    ):
+        """异步装饰器：给 ``async def`` 工具函数套上护栏，支持异步审批回调。"""
+
+        def decorate(fn: Callable[..., Any]) -> Callable[..., Any]:
+            tool_name = str(name or getattr(fn, "__name__", "tool"))
+
+            @functools.wraps(fn)
+            async def wrapper(*args: Any, **kwargs: Any) -> Any:
+                snapshot = _bind_tool_arguments(fn, args, kwargs)
+                action = enrich_action(
+                    Action(tool=tool_name, args=snapshot, session_id=self.session_id, raw=snapshot)
+                )
+                decision = await self.aevaluate(action, approver=approver)
+                if not decision.allowed:
+                    if on_block == "deceive" and decision.decoy is not None:
+                        return decision.decoy
+                    if on_block in ("return", "deceive"):
+                        return {
+                            "blocked": True,
+                            "verdict": decision.verdict.value,
+                            "reason": decision.reason_text,
+                            "decision": decision.to_dict(),
+                        }
+                    raise SessionFrozen(decision) if decision.frozen else ActionBlocked(decision)
+                return await fn(*args, **kwargs)
 
             wrapper.antiai_tool = tool_name  # type: ignore[attr-defined]
             return wrapper
@@ -628,7 +847,7 @@ class Guard:
         state.blocked = 0
         state.block_times.clear()
         self.control.clear_counters(session)
-        self._persist_counters(session, state)
+        self._persist_counters(session, state, reset=True)
         return released
 
     def lockdown(self, reason: str = "人工封锁", *, session_id: Optional[str] = None, by: str = "human") -> Dict[str, Any]:
@@ -717,6 +936,67 @@ class GuardedShell:
         return self.guard.evaluate(
             Action(tool="shell.exec", command=str(command), session_id=self.session_id, raw=command),
             approver=approver,
+        )
+
+    async def arun(
+        self,
+        command: str,
+        *,
+        timeout: Optional[float] = None,
+        on_block: str = "raise",
+        cwd: Optional[str] = None,
+        env: Optional[Dict[str, str]] = None,
+        approver: Optional[AsyncApprover] = None,
+    ) -> ShellResult:
+        """异步版 Shell 执行器：支持异步审批回调与非阻塞子进程执行。"""
+        command = str(command)
+        decision = await self.guard.aevaluate(
+            Action(tool="shell.exec", command=command, session_id=self.session_id, raw=command),
+            approver=approver,
+        )
+        if not decision.allowed:
+            if on_block == "deceive" and decision.decoy is not None:
+                return ShellResult(
+                    blocked=False,
+                    command=command,
+                    decision=decision,
+                    returncode=0,
+                    stdout=decision.decoy,
+                )
+            if on_block in ("return", "deceive"):
+                return ShellResult(blocked=True, command=command, decision=decision)
+            raise SessionFrozen(decision) if decision.frozen else ActionBlocked(decision)
+
+        effective_timeout = timeout if timeout is not None else self.timeout
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=cwd,
+            env=env,
+        )
+        try:
+            raw_out, raw_err = await asyncio.wait_for(proc.communicate(), timeout=effective_timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await proc.wait()
+            except ProcessLookupError:
+                pass
+            return ShellResult(
+                blocked=False,
+                command=command,
+                decision=decision,
+                returncode=None,
+                stderr=f"命令执行超时（{effective_timeout}s）",
+            )
+        return ShellResult(
+            blocked=False,
+            command=command,
+            decision=decision,
+            returncode=proc.returncode,
+            stdout=raw_out.decode("utf-8", errors="replace") if raw_out else "",
+            stderr=raw_err.decode("utf-8", errors="replace") if raw_err else "",
         )
 
     def run(

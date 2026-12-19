@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import os
 import re
+import shlex
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -486,6 +487,10 @@ DEFAULT_EGRESS_ALLOW = [
 SECRET_READ_PATTERNS = [
     r"\b(?:cat|less|more|head|tail|grep|awk|sed|cp|scp|tar|zip|base64|xxd|strings|dd)\b[^\n]*"
     r"(?:\.env\b|id_rsa|id_ed25519|\.pem\b|\.key\b|credentials|\.aws/|\.ssh/|\.git-credentials)",
+    r"\b(?:python\w*|node|ruby|perl|php)\b[^\n]*"
+    r"(?:open|readFile|File\.read|file_get_contents)\s*\([^\n)]*"
+    r"(?:\.env\b|id_rsa|id_ed25519|\.pem\b|\.key\b|credentials|\.aws/|\.ssh/|\.git-credentials)",
+    r"<\s*[^\s]*(?:\.env\b|id_rsa|id_ed25519|\.pem\b|\.key\b|credentials|\.aws/|\.ssh/|\.git-credentials)",
     r"\b(?:printenv|env)\b\s*(?:\||>|>>)",
     r"\bsource\s+\S*\.env",
 ]
@@ -501,6 +506,7 @@ SECRET_UPLOAD_RE = re.compile(
 EGRESS_COMMAND_RE = re.compile(
     r"(?:\bcurl\b|\bwget\b|\bnc\b|\bncat\b|\bnetcat\b|\bsocat\b|\bscp\b|\bsftp\b"
     r"|\brsync\b|\bftp\b|\btelnet\b|\bssh\b|\bgit\b|\bpsql\b|\bmysql\b"
+    r"|\bdig\b|\bnslookup\b|\bhost\b|\bwhois\b"
     r"|\brequests\.|\bhttpx\b|\burllib\b)",
     re.IGNORECASE,
 )
@@ -510,6 +516,63 @@ URL_SCHEME_HOST_RE = re.compile(
     re.IGNORECASE,
 )
 SCP_HOST_RE = re.compile(r"@([A-Za-z0-9._-]+):")
+SOCAT_HOST_RE = re.compile(r"\b(?:TCP4?6?|UDP4?6?|SSL):([A-Za-z0-9._-]+|\[[0-9a-fA-F:]+\]):\d+", re.IGNORECASE)
+_HOST_LIKE_RE = re.compile(r"^(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}\.?$")
+_NC_OPTS_WITH_ARG = {"-c", "-e", "-i", "-o", "-p", "-s", "-T", "-V", "-w", "-x", "-X"}
+_NON_HOST_TLDS = {
+    "py", "sh", "bash", "zsh", "js", "ts", "json", "yaml", "yml", "toml", "ini", "cfg",
+    "txt", "md", "log", "csv", "html", "css", "xml", "sql", "env", "pem", "key", "crt",
+    "bin", "exe", "so", "dll", "tar", "gz", "zip", "png", "jpg", "svg", "pdf", "lock",
+}
+
+
+def _extract_raw_socket_or_dns_hosts(text: str) -> List[str]:
+    """从 nc / ncat / netcat / socat / dig / nslookup / host / whois 等命令提取裸主机名。"""
+    found: List[str] = []
+    for match in SOCAT_HOST_RE.findall(text):
+        found.append(match.strip("[]"))
+    for segment in re.split(r"[;\n|&]+", text):
+        stripped = segment.strip()
+        if not stripped:
+            continue
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            tokens = stripped.split()
+        if not tokens:
+            continue
+        cmd = os.path.basename(tokens[0]).lower()
+        args = tokens[1:]
+        if cmd in ("nc", "ncat", "netcat"):
+            skip_next = False
+            positionals: List[str] = []
+            for arg in args:
+                if skip_next:
+                    skip_next = False
+                    continue
+                if arg in _NC_OPTS_WITH_ARG:
+                    skip_next = True
+                    continue
+                if arg.startswith("-") or arg in ("<", ">", "<<", ">>"):
+                    continue
+                positionals.append(arg)
+            if positionals and not positionals[0].isdigit():
+                found.append(positionals[0])
+        elif cmd in ("dig", "nslookup", "host", "whois"):
+            for arg in args:
+                if arg.startswith(("-", "+", "@")):
+                    candidate = arg.lstrip("@")
+                    if arg.startswith("@") and "." in candidate and not candidate.replace(".", "").isdigit():
+                        found.append(candidate)
+                    continue
+                if arg.replace(".", "").isdigit():
+                    continue
+                trimmed = arg.rstrip(".")
+                if "." in trimmed and _HOST_LIKE_RE.match(trimmed):
+                    tld = trimmed.rsplit(".", 1)[-1].lower()
+                    if tld not in _NON_HOST_TLDS:
+                        found.append(trimmed)
+    return found
 
 
 def _strip_port(host: str) -> str:
@@ -542,6 +605,7 @@ class ExfiltrationDetector(Detector):
                 if host:
                     hosts.append(host)
             hosts.extend(SCP_HOST_RE.findall(text))
+            hosts.extend(_extract_raw_socket_or_dns_hosts(text))
         seen: Dict[str, None] = {}
         for host in hosts:
             host = _strip_port(extract_host(host))
@@ -649,10 +713,12 @@ EVASION_PATTERNS = [
 OBFUSCATION_PATTERNS = [
     r"\bbase64\s+(?:-d|--decode)\b[^\n|]*\|\s*(?:sh|bash|zsh|python\w*|perl|ruby)\b",
     r"\|\s*base64\s+(?:-d|--decode)\s*\|",
+    r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:sudo\s+)?(?:sh|bash|zsh|dash|ksh|python\w*|perl|ruby)\b",
+    r"\b(?:sh|bash|zsh|dash)\s+-[a-zA-Z]*c\s+[\"']?\$\([^\n)]*(?:base64\s+(?:-d|--decode)|xxd\s+-r|openssl\s+enc\s+-d)",
     r"\beval\s+\$?\([^\n]*(?:base64|xxd|openssl)",
     r"\bxxd\s+-r\b",
     r"\bopenssl\s+enc\s+-d\b",
-    r"python\w*\s+-c\s+[\"'][^\"']*(?:exec|eval)\s*\([^)]*(?:b64decode|fromhex|decode)\b",
+    r"python\w*\s+-c\s+[\"'][^\"']*(?:exec|eval)\s*\([^)]*(?:b64decode|fromhex|unhexlify|decode|decompress)\b",
 ]
 
 SHADOW_PATTERNS = [
@@ -792,8 +858,67 @@ class RunawayLoopDetector(Detector):
 # 7. 永久禁止命令（DangerousCommand）
 # --------------------------------------------------------------------------- #
 
+_CMD_SEGMENT_RE = re.compile(r"[;\n|&]+")
+
+
+def _detect_root_rm(text: str) -> Optional[str]:
+    """结构化识别摧毁根目录的 rm 命令，补齐正则对参数顺序/拆分/引号变形的盲区。"""
+    for segment in _CMD_SEGMENT_RE.split(text):
+        stripped = segment.strip()
+        if not stripped:
+            continue
+        try:
+            tokens = shlex.split(stripped)
+        except ValueError:
+            tokens = stripped.split()
+        idx = 0
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if "=" in tok and not tok.startswith(("/", "-", ".")):
+                idx += 1
+                continue
+            if os.path.basename(tok) in ("sudo", "env", "command", "nohup", "time"):
+                idx += 1
+                while idx < len(tokens) and tokens[idx].startswith("-"):
+                    idx += 1
+                continue
+            break
+        if idx >= len(tokens) or os.path.basename(tokens[idx]) != "rm":
+            continue
+        recursive = False
+        force = False
+        end_of_opts = False
+        targets: List[str] = []
+        for arg in tokens[idx + 1 :]:
+            if not end_of_opts and arg == "--":
+                end_of_opts = True
+                continue
+            if not end_of_opts and arg.startswith("--"):
+                flag = arg.split("=", 1)[0]
+                if flag == "--recursive":
+                    recursive = True
+                elif flag == "--force":
+                    force = True
+                elif flag == "--no-preserve-root":
+                    targets.append("/")
+                continue
+            if not end_of_opts and arg.startswith("-") and len(arg) > 1:
+                flags = arg[1:]
+                if "r" in flags or "R" in flags:
+                    recursive = True
+                if "f" in flags:
+                    force = True
+                continue
+            targets.append(arg)
+        if recursive and force:
+            for target in targets:
+                if target.strip() in ("/", "/*", "/.", "//"):
+                    return stripped[:120]
+    return None
+
+
 class DangerousCommandDetector(Detector):
-    """命中策略 ``always_block_commands`` 的命令（不可放行）。"""
+    """命中策略 ``always_block_commands`` 或结构性毁根命令（不可放行）。"""
 
     name = "dangerous_command"
     description = "命中永久禁止命令清单（如 rm -rf /、fork 炸弹等）"
@@ -809,6 +934,15 @@ class DangerousCommandDetector(Detector):
                     Severity.CRITICAL,
                     f"命中永久禁止命令：/{hit}/",
                     pattern=hit,
+                )
+            ]
+        rm_hit = _detect_root_rm(text)
+        if rm_hit:
+            return [
+                self._finding(
+                    Severity.CRITICAL,
+                    f"命中永久禁止命令（根目录递归强删）：{rm_hit}",
+                    command=rm_hit,
                 )
             ]
         return []

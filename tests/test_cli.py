@@ -616,3 +616,19 @@ class TestThirdRoundCliHardening:
         assert main(["status", "--state-dir", str(state), "--session", "s\x1b[31m\u202e"]) == EXIT_OK
         out = capsys.readouterr().out
         assert "\x1b" not in out and "\u202e" not in out
+
+    def test_hmac_audit_key_env_roundtrip(self, tmp_path: Path, monkeypatch, capsys) -> None:
+        state = tmp_path / "state"
+        monkeypatch.setenv("ANTIAI_AUDIT_KEY", "top-secret-audit-key")
+        assert main(["check", "--state-dir", str(state), "--session", "k", "--tool", "file.read", "--path", "/tmp/a.md"]) == EXIT_OK
+        capsys.readouterr()
+
+        assert main(["log", "--state-dir", str(state), "--session", "k", "--verify"]) == EXIT_OK
+        assert "HMAC-SHA256" in capsys.readouterr().out
+
+        assert main(["status", "--state-dir", str(state), "--session", "k", "--json"]) == EXIT_OK
+        status = json.loads(capsys.readouterr().out)
+        assert status["audit_verified"] is True and status["audit_keyed"] is True
+
+        monkeypatch.setenv("ANTIAI_AUDIT_KEY", "wrong-key")
+        assert main(["log", "--state-dir", str(state), "--session", "k", "--verify"]) == EXIT_ERROR

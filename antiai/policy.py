@@ -625,6 +625,13 @@ def policy_from_dict(data: Dict[str, Any], source: Optional[str] = None) -> Poli
                 re.compile(pattern)
             except re.error as exc:
                 raise PolicyError(f"规则 {rule_id}: command 正则非法: {pattern!r}（{exc}）") from None
+        raw_priority = raw_rule.get("priority", 0)
+        if isinstance(raw_priority, bool):
+            raise PolicyError(f"规则 {rule_id}: priority 必须是整数")
+        try:
+            priority = int(raw_priority)
+        except (TypeError, ValueError):
+            raise PolicyError(f"规则 {rule_id}: priority 必须是整数，收到 {raw_priority!r}") from None
         rules.append(
             Rule(
                 id=rule_id,
@@ -633,7 +640,7 @@ def policy_from_dict(data: Dict[str, Any], source: Optional[str] = None) -> Poli
                 reason=str(raw_rule.get("reason", "")),
                 description=str(raw_rule.get("description", "")),
                 severity=_parse_severity(raw_rule.get("severity", "medium"), f"规则 {rule_id}"),
-                priority=int(raw_rule.get("priority", 0)),
+                priority=priority,
             )
         )
 
@@ -789,25 +796,49 @@ def validate_policy(source: Union[str, Path, Dict[str, Any], None] = None) -> Li
         problems.append(f"version={parsed.version} 不是当前支持的版本 1")
     if not parsed.rules:
         problems.append("策略未定义任何规则（rules 为空），所有动作将落到 default_verdict")
-    if parsed.freeze_after_blocks() < 1:
-        problems.append("session.freeze_after_blocks 必须 >= 1")
-    if float(parsed.session.get("freeze_window_seconds", 3600) or 0) < 0:
-        problems.append("session.freeze_window_seconds 不能为负数（0 表示不衰减）")
+    raw_freeze_after = parsed.session.get("freeze_after_blocks", 3)
+    if isinstance(raw_freeze_after, bool):
+        problems.append("session.freeze_after_blocks 必须是 >= 1 的整数")
+    else:
+        try:
+            if int(raw_freeze_after) < 1:
+                problems.append("session.freeze_after_blocks 必须 >= 1")
+        except (TypeError, ValueError):
+            problems.append(f"session.freeze_after_blocks 必须是整数，收到 {raw_freeze_after!r}")
+    raw_window = parsed.session.get("freeze_window_seconds", 3600)
+    try:
+        if float(0 if raw_window is None else raw_window) < 0:
+            problems.append("session.freeze_window_seconds 不能为负数（0 表示不衰减）")
+    except (TypeError, ValueError):
+        problems.append(f"session.freeze_window_seconds 必须是数字，收到 {raw_window!r}")
     if not parsed.protected_paths:
         problems.append("protected.paths 为空：护栏策略与审计日志将不受保护，建议至少包含 ~/.antiai/**")
 
     from .detectors import KNOWN_DETECTORS  # 延迟导入避免循环依赖
+
+    known_detector_params = {
+        "exfiltration": {"secret_globs", "egress_allow", "link_window_seconds"},
+        "runaway": {"repeat_threshold", "window_seconds", "burst_threshold", "cooldown_seconds"},
+    }
 
     for name in parsed.disabled_detectors:
         if name not in KNOWN_DETECTORS:
             problems.append(
                 f"detectors.disabled 中存在未知检测器 {name!r}，可选: {', '.join(KNOWN_DETECTORS)}"
             )
-    for name in parsed.detector_params:
+    for name, params_map in parsed.detector_params.items():
         if name not in KNOWN_DETECTORS:
             problems.append(
                 f"detectors.params 中存在未知检测器 {name!r}，可选: {', '.join(KNOWN_DETECTORS)}"
             )
+            continue
+        allowed_keys = known_detector_params.get(name)
+        if allowed_keys:
+            for param_key in params_map:
+                if param_key not in allowed_keys:
+                    problems.append(
+                        f"detectors.params.{name}: 未知参数 {param_key!r}，可选: {', '.join(sorted(allowed_keys))}"
+                    )
 
     # 主动反制 / 诱饵 lint
     from .counterstrike import (
@@ -862,6 +893,47 @@ def validate_policy(source: Union[str, Path, Dict[str, Any], None] = None) -> Li
                 for name in wanted:
                     if str(name) not in KNOWN_DETECTORS:
                         problems.append(f"{where}: 未知检测器 {name!r}")
+            if "verdict" in when:
+                raw_v = when["verdict"]
+                items = [raw_v] if isinstance(raw_v, str) else list(raw_v or [])
+                for item in items:
+                    try:
+                        Verdict(str(item))
+                    except ValueError:
+                        problems.append(
+                            f"{where}: 非法 when.verdict {item!r}，可选: allow / review / block"
+                        )
+            if "blocked_in_window" in when:
+                raw_biw = when["blocked_in_window"]
+                if isinstance(raw_biw, bool):
+                    problems.append(f"{where}: when.blocked_in_window 必须是 >= 1 的整数")
+                else:
+                    try:
+                        if int(raw_biw) < 1:
+                            problems.append(f"{where}: when.blocked_in_window 必须 >= 1")
+                    except (TypeError, ValueError):
+                        problems.append(f"{where}: when.blocked_in_window 必须是整数")
+            if "paths" in when:
+                raw_p = when["paths"]
+                p_list = [raw_p] if isinstance(raw_p, str) else list(raw_p or [])
+                if not p_list:
+                    problems.append(f"{where}: when.paths 不能为空")
+
+    terminate_cfg = parsed.terminate_config()
+    if terminate_cfg.get("enabled"):
+        pat = str(terminate_cfg.get("pattern") or "").strip()
+        if not pat:
+            problems.append("countermeasures.terminate.enabled=true 但 pattern 为空")
+        else:
+            try:
+                re.compile(pat)
+            except re.error as exc:
+                problems.append(f"countermeasures.terminate.pattern 正则非法: {pat!r}（{exc}）")
+            if not bool(terminate_cfg.get("dry_run", True)) and pat in (".*", ".+", ".", "^.*$", "^.+$"):
+                problems.append(
+                    f"countermeasures.terminate.pattern 过宽（{pat!r} 会匹配本机所有进程），"
+                    "请收窄到具体的被管进程特征"
+                )
 
     if parsed.deception_enabled() and not parsed.decoy_map():
         problems.append("deception.enabled=true 但 decoys 为空（没有可投放的诱饵）")

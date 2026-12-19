@@ -4,6 +4,38 @@
 
 ---
 
+## [0.8.0] - 2026-12-19
+
+### 新增：第四轮反查与实战加固（THEORY.md §11）
+- **`@guard.tool` 位置参数绑定与原生异步 API（A1 / A2）**：
+  - 修复 `@guard.tool` / `@guard.async_tool` 包装的函数以位置参数调用时参数落入 `positional`
+    导致 `action.path` / `action.command` 为空并绕过规则与检测器的问题（改用 `inspect.signature`
+    精确绑定参数名与默认值）；
+  - 修复同步 `evaluate` 收到 `async def` 审批回调时把未 `await` 的协程对象误判为 `True`
+    （fail-open）的隐患，改为关闭协程并 fail-closed；
+  - 新增原生异步接口：`await guard.aevaluate(...)`、`await guard.acheck(...)`、
+    `@guard.async_tool(...)`、`await shell.arun(...)`，支持同步或异步审批回调。
+- **MCP `tools/call` 与 `kwargs` 适配**：`adapters.normalize_action` 原生支持 MCP JSON-RPC
+  `{"method": "tools/call", "params": {"name": ..., "arguments": ...}}` 与 `kwargs` 参数字典，
+  覆盖 OpenAI Chat / Responses、Anthropic `tool_use` 与 MCP 四类主流工具调用形态。
+- **可选 HMAC-SHA256 审计链与跨进程文件锁（A4 / L3 / P2）**：
+  - `AuditLog`、`Guard(audit_key=...)` 与 CLI 环境变量 `ANTIAI_AUDIT_KEY` 支持可选的
+    `HMAC-SHA256` 签名审计链（未设置时与原有 sha256 链 100% 兼容）；
+  - 审计追加与会话计数持久化引入 POSIX `fcntl.flock` 跨进程独占锁与增量合并，多进程并发调用
+    不再丢失拦截计数或破坏哈希链；`antiai status` 同时校验 `control.jsonl`（审计文件不可读时
+    降级报告而不崩溃）。
+- **Shell 混淆与外泄检测加固（D / E / C）**：
+  - `DangerousCommandDetector` 新增 `rm` 毁根的结构化识别（覆盖 `rm -fr /`、`rm -r -f /`、
+    `--recursive --force`、`--no-preserve-root`、`rm -rf /*`、`r'm' -rf /` 等变体）；
+  - `EvasionDetector` 新增 `curl`/`wget` 管道直执行 shell 与 `bash -c "$(base64 -d)"` 检测；
+  - `ExfiltrationDetector` 新增脚本读取敏感文件（`open(".env")`）、`< ~/.env` 重定向、DNS
+    外泄（`dig`/`nslookup`/`host`/`whois`）与裸 socket 工具（`nc`/`ncat`/`socat`）外泄检测。
+- **策略校验补全与防崩溃（A3 / A8）**：`policy_from_dict` 拦截非整数 `priority`；`validate_policy`
+  补齐 `when.verdict` / `blocked_in_window` / `paths`、过宽 `terminate.pattern`（如 `.*`）、
+  未知检测器参数键校验，修复非数字 `session` 字段抛未捕获异常的问题。
+
+---
+
 ## [0.7.0] - 2026-12-18
 
 ### 新增：第三轮理论反查（THEORY.md §10）

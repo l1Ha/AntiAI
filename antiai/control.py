@@ -16,13 +16,34 @@ Guard 在每次判定前读取标志；冻结后所有动作一律阻止，直�
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import os
 import re
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — 非 POSIX 平台自动退化为进程内锁
+    fcntl = None  # type: ignore[assignment]
+
+
+@contextmanager
+def file_lock(path: Path) -> Iterator[None]:
+    """跨进程建议性独占锁（POSIX ``fcntl.flock``；非 POSIX 平台退化为空操作）。"""
+    if fcntl is None:  # pragma: no cover
+        yield
+        return
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+", encoding="utf-8") as handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def safe_session_name(session: str) -> str:
@@ -153,6 +174,17 @@ class SessionControl:
 
     def write_counters(self, session: str, counters: Dict[str, Any]) -> None:
         _atomic_write_json(self._counters_path(session), counters)
+
+    def update_counters(
+        self, session: str, updater: Callable[[Dict[str, Any]], Dict[str, Any]]
+    ) -> Dict[str, Any]:
+        """在跨进程文件锁下读-改-写会话计数，避免并发多进程丢失计数（理论 P2）。"""
+        lock_path = self.sessions_dir / f".{self._safe(session)}.state.lock"
+        with file_lock(lock_path):
+            current = self.read_counters(session)
+            updated = updater(dict(current))
+            _atomic_write_json(self._counters_path(session), updated)
+            return updated
 
     def clear_counters(self, session: str) -> bool:
         path = self._counters_path(session)

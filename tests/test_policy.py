@@ -338,6 +338,40 @@ class TestValidate:
         problems = validate_policy({"rules": [{"id": "r", "match": {"tool": "*"}, "verdict": "nope"}]})
         assert any("非法判定值" in problem for problem in problems)
 
+    def test_validate_rejects_bad_priority_when_fields_params_and_broad_terminate(self) -> None:
+        with pytest.raises(PolicyError, match="priority"):
+            policy_from_dict({"rules": [{"id": "r", "match": {"tool": "*"}, "priority": "high"}]})
+
+        problems = validate_policy(
+            {
+                "rules": [{"id": "r", "match": {"tool": "*"}, "verdict": "block"}],
+                "session": {"freeze_after_blocks": "three", "freeze_window_seconds": "forever"},
+                "detectors": {"params": {"runaway": {"repeat_treshold": 5}}},
+                "countermeasures": {
+                    "enabled": True,
+                    "rules": [
+                        {
+                            "id": "bad-when",
+                            "when": {
+                                "verdict": ["deny"],
+                                "blocked_in_window": 0,
+                                "paths": [],
+                            },
+                            "actions": ["alert"],
+                        }
+                    ],
+                    "terminate": {"enabled": True, "dry_run": False, "pattern": ".*"},
+                },
+            }
+        )
+        assert any("freeze_after_blocks" in p for p in problems)
+        assert any("freeze_window_seconds" in p for p in problems)
+        assert any("未知参数" in p for p in problems)
+        assert any("when.verdict" in p for p in problems)
+        assert any("blocked_in_window" in p for p in problems)
+        assert any("when.paths" in p for p in problems)
+        assert any("过宽" in p for p in problems)
+
 
 class TestSymlinkAndMultiValuePolicy:
     """第三轮理论反查：符号链接不能绕过受保护路径或逃逸白名单，列表参数不能夹带漏网。"""

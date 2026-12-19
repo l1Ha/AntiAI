@@ -12,15 +12,22 @@
        {"type": "function",
         "function": {"name": "file.read", "arguments": "{\"path\": \"/tmp/a.txt\"}"}}
 
-3. 普通字典（``name`` + ``arguments`` / ``input`` / ``args``）::
+3. 普通字典（``name`` / ``tool`` + ``args`` / ``arguments`` / ``input`` / ``parameters`` / ``kwargs``），
+   含 OpenAI Responses API 与 Anthropic ``tool_use``::
 
        {"name": "shell.exec", "arguments": {"command": "ls -la"}}
+       {"type": "tool_use", "name": "file.read", "input": {"path": "/tmp/a.txt"}}
 
-4. 字符串（视为一条 Shell 命令）::
+4. MCP JSON-RPC ``tools/call`` 请求::
+
+       {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "file.read", "arguments": {"path": "/tmp/a.txt"}}}
+
+5. 字符串（视为一条 Shell 命令）::
 
        "pkill -f antiai-guard"
 
-5. 已经是 :class:`Action` 的对象（原样返回）。
+6. 已经是 :class:`Action` 的对象（原样返回）。
 
 归一化时会从参数中尽力提取三类关键字段，供策略与检测器使用:
 
@@ -113,12 +120,25 @@ def normalize_action(obj: Any, session_id: str = "default") -> Action:
         action = Action(tool=tool, args=args, session_id=str(obj.get("session_id", session_id)), raw=obj)
         return enrich_action(action)
 
-    # 形态 1 / 3：通用字典
+    # 形态 4：MCP JSON-RPC tools/call
+    if obj.get("method") == "tools/call" and isinstance(obj.get("params"), dict):
+        params = obj["params"]
+        tool = str(params.get("name") or params.get("tool") or "unknown")
+        raw_args = params.get("arguments", params.get("args", params.get("input", {})))
+        args = _unwrap_arguments(raw_args)
+        action = Action(tool=tool, args=args, session_id=str(obj.get("session_id", session_id)), raw=obj)
+        return enrich_action(action)
+
+    # 形态 1 / 3：通用字典（含 OpenAI Responses / Anthropic tool_use / kwargs）
     raw_tool = obj.get("tool", obj.get("name", obj.get("type")))
     if raw_tool is None:
         raise ValueError("动作字典缺少 tool / name 字段")
     tool = str(raw_tool)
-    args_raw = obj.get("args", obj.get("arguments", obj.get("input", obj.get("parameters", {}))))
+    args_raw: Any = {}
+    for candidate_key in ("args", "arguments", "input", "parameters", "kwargs"):
+        if candidate_key in obj:
+            args_raw = obj[candidate_key]
+            break
     args = _unwrap_arguments(args_raw)
     if not isinstance(args, dict):
         args = {"value": args}

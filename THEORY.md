@@ -1,8 +1,8 @@
 # ANTIAI 设计理论
 
 本文档推导 ANTIAI 的理论基础：系统模型、设计公理、可论证的性质、诚实的边界，
-以及理论与代码的对应关系。理论不是装饰——**v0.4.0 的四项修复、v0.5.0 的七项修复与
-v0.7.0 的六项修复都是用这套理论反查代码找出来的**（见 §8、§9、§10）。
+以及理论与代码的对应关系。理论不是装饰——**v0.4.0 的四项修复、v0.5.0 的七项修复、
+v0.7.0 的六项修复与 v0.8.0 的五项演进都是用这套理论反查代码找出来的**（见 §8–§11）。
 
 方法说明：本文使用工程化公理（axiom）与性质（property）而非数学定理。
 公理是"接受后其余设计随之推导"的决策前提；性质是从公理 + 实现可论证推出的
@@ -280,14 +280,17 @@ A 既没有"悔棋"的手段，也没有"借刀"的手段，对抗的天平随�
 - **L2 模式检测的召回上限**：模式匹配对混淆、变形、未见话术的召回有限
   （攻防是持续的 cat-and-mouse）。→ 证据型检测（蜜罐/canary，P3）不受
   混淆影响，应作为主补充而非装饰。
-- **L3 审计链的自证盲区**：哈希链没有密钥。它能证明"记录之间没有断开"，
+- **L3 审计链的自证盲区**：默认的无密钥哈希链能证明"记录之间没有断开"，
   证明不了"这些记录就是当初写下的那些"——能写审计文件的对手可以把整条链
-  换成一条自洽的假链，或截掉尾部保留前缀。→ **外部锚点**：
-  `antiai log --head` 导出链头，存到护栏（及被管对象）够不着的地方；
+  换成一条自洽的假链，或截掉尾部保留前缀。→ 两层对价手段：
+  (1) **外部锚点**：`antiai log --head` 导出链头，存到护栏（及被管对象）够不着的地方；
   `antiai log --anchor <hash>` 要求锚点仍在链中——锚点缺失即其后被截断或
   整链被重写（伪造出指定哈希等于求 sha256 原像）。两次锚点之间的窗口仍不可
-  见：锚点越频繁，盲区越小。`antiai log --verify` 应在**只读挂载**或独立
-  账号下运行。
+  见：锚点越频繁，盲区越小。
+  (2) **可选 HMAC 密钥链（v0.8.0 起）**：当审计密钥仅由监督方持有、未暴露给被管进程时，
+  通过 `Guard(audit_key=...)` 或操作者环境变量 `ANTIAI_AUDIT_KEY` 启用 `HMAC-SHA256`
+  链——即便对手拿到审计文件写权限，也无法伪造出校验通过的新链。
+  `antiai log --verify` 应在**只读挂载**或独立账号下运行。
 - **L4 canary 剥离**：攻击者若察觉标记可剥离内容级信号。→ 路径级触发
   兜底（文件被触碰即命中），命令文本与结构化路径都按真实路径与
   设备号+inode 识别别名（v0.5.0 之前命令文本只匹配绝对路径字面量、别名一律
@@ -307,18 +310,18 @@ A 既没有"悔棋"的手段，也没有"借刀"的手段，对抗的天平随�
 
 | 理论 | 实现落点 | 验证 |
 | :--- | :--- | :--- |
-| A1 | `guard.evaluate`（default_verdict、检测器异常兜底、审计失败翻转） | `TestAuditFailureClosed`、`TestAuditDirectoryUnavailable` |
-| A2 | `models.most_restrictive` + 判定合成；列表/多值参数全量扫描 | `test_detector_cannot_be_whitelisted`、`TestSymlinkAndMultiValuePolicy`、`test_list_command_preserves_all_arguments` |
-| A3 | findings 独立进入 ⊔；`validate_policy` 的 allow 优先级提示 | 同上 |
-| A4 | `audit.py` 哈希链 + `_write_audit` 返回值检查；降级（含隔离恢复）先留痕 | `test_audit_*`、`TestAuditFailureClosed`、`TestDeescalationRequiresAudit`、`TestDeescalationAuditFirst`、`test_restore_requires_audit_first_and_handles_exdev` |
+| A1 | `guard.evaluate`（default_verdict、检测器异常兜底、审计失败翻转、同步审批协程 fail-closed） | `TestAuditFailureClosed`、`TestAuditDirectoryUnavailable`、`test_sync_approver_returning_coroutine_fails_closed` |
+| A2 | `models.most_restrictive` + 判定合成；列表/多值参数全量扫描；`@guard.tool` 位置参数签名绑定 | `test_detector_cannot_be_whitelisted`、`TestSymlinkAndMultiValuePolicy`、`test_list_command_preserves_all_arguments`、`test_tool_decorator_binds_positional_path_and_command` |
+| A3 | findings 独立进入 ⊔；`validate_policy` 全量语义校验（priority / when / terminate / detector params） | 同上、`test_validate_rejects_bad_priority_when_fields_params_and_broad_terminate` |
+| A4 | `audit.py` 哈希链 + 可选 HMAC-SHA256 + 跨进程 `flock` + `_write_audit` 返回值检查；降级（含隔离恢复）先留痕 | `test_audit_*`、`test_hmac_keyed_chain_resists_keyless_rewrite`、`test_concurrent_subprocess_appends_keep_chain_intact`、`TestAuditFailureClosed`、`TestDeescalationRequiresAudit`、`TestDeescalationAuditFirst`、`test_restore_requires_audit_first_and_handles_exdev` |
 | A5 | `Guard.__init__` 自动注入 state_dir 与策略文件保护；`path_matches` 符号链接解析；`TamperDetector._paths_in_text`（含裸相对名 / 符号链接 / 环境变量）；`state_dir` 绝对化 | `TestStateDirAutoProtection`、`TestPolicyFileAutoProtection`、`TestRelativeStateDir`、`test_bare_relative_names_resolve_against_cwd`、`test_symlink_and_multi_path_cannot_bypass_tamper` |
-| A6 | `counterstrike._resolve_targets`（pgrep + 排除自身树）、幂等恢复命令 | `TestTerminateMinimization` |
-| A7 | 计数持久化 + `release` 清零；长驻 `Guard` 每次判定同步磁盘冻结/计数；控制标志文件化；审计不可用不降级 | `TestFreeze`、`test_counters_persist_across_guard_instances`、`TestCrossProcessStateSync` |
+| A6 | `counterstrike._resolve_targets`（pgrep + 排除自身树）、幂等恢复命令；`validate_policy` 拒绝过宽 terminate pattern | `TestTerminateMinimization`、`test_validate_rejects_bad_priority_when_fields_params_and_broad_terminate` |
+| A7 | 计数持久化 + 跨进程 `flock` 合并 + `release` 清零；长驻 `Guard` 每次判定同步磁盘冻结/计数；控制标志文件化；审计不可用不降级 | `TestFreeze`、`test_counters_persist_across_guard_instances`、`TestCrossProcessStateSync`、`test_concurrent_subprocess_blocks_do_not_lose_counts` |
 | A8 | `counterstrike._act_quarantine`（realpath + 清单复核 + 排除护栏资产）；restore / report / decoy 条目名与真实路径边界校验 | `TestQuarantineContainment`、`TestQuarantineRespectsBoundaries`、`TestQuarantineRestore`、`TestThirdRoundCliHardening`、`test_remove_pack_rejects_traversal_and_symlink_escape` |
-| P2 | `freeze_window_seconds` / `freeze_after_blocks` + 跨进程同步 | `test_freeze_window_expiry`、`TestCrossProcessStateSync` |
-| P3/P4 | `honeytokens.py`（含别名识别与大小写归一化）、`decoys.py`、deception、`on_block="deceive"` | `TestHoneytokenIntegration`、`test_match_paths_recognizes_every_alias_of_the_file`、`test_find_and_describe_are_case_insensitive`、`TestShellDecoy` |
+| P2 | `freeze_window_seconds` / `freeze_after_blocks` + 跨进程同步与锁合并 | `test_freeze_window_expiry`、`TestCrossProcessStateSync`、`test_concurrent_subprocess_blocks_do_not_lose_counts` |
+| P3/P4 | `honeytokens.py`（含别名识别与大小写归一化）、`decoys.py`、deception、`on_block="deceive"`、MCP/多协议适配 | `TestHoneytokenIntegration`、`test_match_paths_recognizes_every_alias_of_the_file`、`test_find_and_describe_are_case_insensitive`、`TestShellDecoy`、`test_mcp_tools_call_normalized` |
 | P5 | `unlock` / `release` / `quarantine restore`；隔离条目名原子占位、跨文件系统回退 | `test_lockdown_roundtrip`、`test_same_second_same_name_files_do_not_overwrite_each_other`、`test_cross_device_quarantine_falls_back_to_copy_and_chmod_0600` |
-| L3 | `AuditLog.head` / `contains_hash`、`antiai log --head/--anchor` | `test_head_and_anchor`、`TestLogAnchor` |
+| L3 | `AuditLog` 可选 HMAC-SHA256 密钥链 + `head` / `contains_hash`、`antiai log --head/--anchor` | `test_head_and_anchor`、`TestLogAnchor`、`test_hmac_keyed_chain_resists_keyless_rewrite`、`test_hmac_audit_key_env_roundtrip` |
 | L5 | `display.py`、`Action.describe`、`Decision.reason_text`、事件报告与 CLI 输出渲染 | `TestDisplaySanitization`、`TestApproverDisplay`、`TestThirdRoundCliHardening` |
 | 文档 | 文档引用的测试名必须存在；示例脚本必须能跑 | `test_every_referenced_test_exists`、`test_example_runs_cleanly` |
 
@@ -458,3 +461,33 @@ A 既没有"悔棋"的手段，也没有"借刀"的手段，对抗的天平随�
    大小写归一化与原子落盘；`pyproject.toml` 迁移至 PEP 639 SPDX `license = "MIT"`。
    测试：`TestThirdRoundCliHardening`、`test_remove_pack_rejects_traversal_and_symlink_escape`、
    `test_find_and_describe_are_case_insensitive`。
+
+---
+
+## 11. 第四轮反查与实战加固记录（v0.8.0）
+
+这一轮的问法是："把护栏真正接进现代异步 Agent、MCP 工具链与并发多进程脚本时，哪些默认用法
+或常见混淆手法会让公理悄悄失效？"查出并落地五类演进：
+
+1. **A1 / A2 违反（装饰器位置参数绕过 + 异步审批 fail-open）**：`@guard.tool` 把位置参数
+   装进 `{"positional": [...]}`，导致 `read_file("~/.antiai/STOP.json")` 的 `action.path` 为空、
+   跳过路径规则与检测器；同步 `evaluate` 收到 `async def` 审批回调时 `bool(coro)` 恒为
+   `True`（把未 `await` 的协程当成了批准！）。→ 按函数签名绑定位置参数，同步审批收到
+   awaitable 一律关闭并 fail-closed，同时提供原生异步接口 `aevaluate` / `acheck` /
+   `async_tool` / `GuardedShell.arun`。测试：`TestToolBindingAndAsync`。
+2. **A4 / L3 演进（HMAC 密钥链 + 跨进程文件锁）**：无密钥链无法防整链伪造，并发多进程追加
+   审计与持久化计数会产生竞态。→ `AuditLog` 支持 `ANTIAI_AUDIT_KEY` / `Guard(audit_key=...)`
+   可选 HMAC-SHA256 链，审计追加与会话计数读-改-写均加 POSIX `fcntl.flock` 独占锁。
+   测试：`test_hmac_keyed_chain_resists_keyless_rewrite`、
+   `test_concurrent_subprocess_appends_keep_chain_intact`、
+   `test_concurrent_subprocess_blocks_do_not_lose_counts`、`test_hmac_audit_key_env_roundtrip`。
+3. **D / E / C 变体补齐**：`DangerousCommandDetector` 增加 `rm` 毁根的结构化识别（覆盖
+   `rm -fr /`、`rm -r -f /`、`--recursive --force`、`--no-preserve-root`、`/*`、`r'm'`）；
+   `EvasionDetector` 覆盖 `curl`/`wget` 管道直执行 shell 与 `bash -c "$(base64 -d)"`；
+   `ExfiltrationDetector` 覆盖脚本 `open(".env")`、`< ~/.env`、DNS 外泄（`dig`/`nslookup`）
+   与 `nc`/`socat` 裸主机外泄。测试：`TestDangerousCommand`、
+   `test_raw_socket_and_dns_exfiltration_detected`。
+4. **协议适配与校验补全**：`adapters` 原生支持 MCP JSON-RPC `tools/call` 与 `kwargs` 参数；
+   `validate_policy` 补齐 `when.verdict` / `blocked_in_window` / `paths`、过宽 `terminate.pattern`、
+   未知检测器参数键以及非数字字段防崩溃。测试：`test_mcp_tools_call_normalized`、
+   `test_validate_rejects_bad_priority_when_fields_params_and_broad_terminate`。
